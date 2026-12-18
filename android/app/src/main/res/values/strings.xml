@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ImgSync</string>
+    <string name="mode_label">This profile</string>
+    <string name="mode_uploader">Uploader — send this profile\'s photos and videos to the VPS</string>
+    <string name="mode_downloader">Downloader — fetch what the VPS holds and save it here</string>
+    <string name="base_url_label">Server URL</string>
+    <string name="base_url_hint">https://photos.example.com</string>
+    <string name="token_label">Token</string>
+    <string name="device_label">Device name (shown on the server)</string>
+    <string name="folder_label">Download folder (DCIM/Camera is backed up by Google Photos by default)</string>
+    <string name="save">Save</string>
+    <string name="sync_now">Sync now</string>
+    <string name="refresh">Refresh</string>
+    <string name="status_label">Last run: %1$s</string>
+    <string name="warning_cleartext">Warning: http:// sends your token and photos unencrypted. Use https:// unless this is a trusted network.</string>
+    <string name="warning_incomplete">Enter the server URL and token to enable syncing.</string>
+</resources>

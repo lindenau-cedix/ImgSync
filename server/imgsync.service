@@ -1,0 +1,22 @@
+[Unit]
+Description=ImgSync media relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=imgsync
+Group=imgsync
+EnvironmentFile=/etc/imgsync.env
+Environment=IMGSYNC_DATA=/var/lib/imgsync
+ExecStart=/usr/bin/python3 /opt/imgsync/imgsyncd.py --host 127.0.0.1 --port 8730
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/imgsync
+
+[Install]
+WantedBy=multi-user.target

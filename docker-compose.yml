@@ -1,0 +1,65 @@
+# ImgSync relay — docker compose stack.
+#
+#   cp server/.env.example .env      # then edit the token
+#   docker compose up -d --build
+#
+# The relay listens on 127.0.0.1:8730 of the host. Put a TLS proxy in front of
+# it (the bundled caddy service, or your own nginx) so the token and the photos
+# never cross the internet unencrypted.
+services:
+  imgsync:
+    build:
+      context: ./server
+    image: imgsync-relay:latest
+    container_name: imgsync
+    restart: unless-stopped
+    environment:
+      IMGSYNC_TOKEN: ${IMGSYNC_TOKEN:?set IMGSYNC_TOKEN in .env or the environment}
+      IMGSYNC_DATA: /data
+      IMGSYNC_HOST: 0.0.0.0
+      IMGSYNC_PORT: "8730"
+    volumes:
+      - imgsync-data:/data
+    ports:
+      - "127.0.0.1:${IMGSYNC_PORT:-8730}:8730"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          import os, sys, urllib.request
+          request = urllib.request.Request(
+              "http://127.0.0.1:8730/api/health",
+              headers={"Authorization": "Bearer " + os.environ["IMGSYNC_TOKEN"]},
+          )
+          sys.exit(0 if urllib.request.urlopen(request, timeout=3).status == 200 else 1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # Optional TLS front end: docker compose --profile tls up -d
+  caddy:
+    build:
+      context: ./server
+      dockerfile: caddy.Dockerfile
+    image: imgsync-caddy:latest
+    profiles: [tls]
+    restart: unless-stopped
+    depends_on:
+      imgsync:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      IMGSYNC_DOMAIN: ${IMGSYNC_DOMAIN:-localhost}
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  imgsync-data:
+  caddy-data:
+  caddy-config:

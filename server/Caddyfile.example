@@ -1,0 +1,5 @@
+# Caddy terminates TLS and forwards to imgsyncd on localhost.
+# Replace photos.example.com with your domain and open ports 80/443.
+photos.example.com {
+    reverse_proxy 127.0.0.1:8730
+}

@@ -1,0 +1,3 @@
+{$IMGSYNC_DOMAIN:localhost} {
+    reverse_proxy imgsync:8730
+}
