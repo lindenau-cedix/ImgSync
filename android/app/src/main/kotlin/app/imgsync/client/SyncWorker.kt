@@ -53,11 +53,11 @@ class SyncWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val prefs = Prefs(applicationContext)
         if (!prefs.isConfigured) {
-            prefs.lastStatus = "Set the server URL and token first."
+            prefs.lastStatus = "Set the server URL, Cloudflare Client ID and Client Secret first."
             return@withContext Result.success()
         }
         val remote = try {
-            HttpRemoteStore(prefs.baseUrl, prefs.token, prefs.deviceName)
+            HttpRemoteStore(prefs.baseUrl, prefs.cfClientId, prefs.cfClientSecret, prefs.deviceName)
         } catch (e: IllegalArgumentException) {
             prefs.lastStatus = "Invalid settings: ${e.message}"
             return@withContext Result.failure()

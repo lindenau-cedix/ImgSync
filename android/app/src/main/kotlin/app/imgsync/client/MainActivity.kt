@@ -18,7 +18,8 @@ class MainActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var modeGroup: RadioGroup
     private lateinit var baseUrlInput: EditText
-    private lateinit var tokenInput: EditText
+    private lateinit var clientIdInput: EditText
+    private lateinit var clientSecretInput: EditText
     private lateinit var deviceInput: EditText
     private lateinit var folderInput: EditText
     private lateinit var statusView: TextView
@@ -31,7 +32,8 @@ class MainActivity : Activity() {
 
         modeGroup = findViewById(R.id.mode_group)
         baseUrlInput = findViewById(R.id.base_url)
-        tokenInput = findViewById(R.id.token)
+        clientIdInput = findViewById(R.id.cf_client_id)
+        clientSecretInput = findViewById(R.id.cf_client_secret)
         deviceInput = findViewById(R.id.device)
         folderInput = findViewById(R.id.folder)
         statusView = findViewById(R.id.status)
@@ -44,7 +46,8 @@ class MainActivity : Activity() {
             modeGroup.check(if (hasPlayServices()) R.id.mode_downloader else R.id.mode_uploader)
         }
         baseUrlInput.setText(prefs.baseUrl)
-        tokenInput.setText(prefs.token)
+        clientIdInput.setText(prefs.cfClientId)
+        clientSecretInput.setText(prefs.cfClientSecret)
         deviceInput.setText(prefs.deviceName)
         folderInput.setText(prefs.targetFolder)
 
@@ -77,7 +80,8 @@ class MainActivity : Activity() {
             SyncMode.UPLOADER
         }
         prefs.baseUrl = baseUrlInput.text.toString()
-        prefs.token = tokenInput.text.toString()
+        prefs.cfClientId = clientIdInput.text.toString()
+        prefs.cfClientSecret = clientSecretInput.text.toString()
         prefs.deviceName = deviceInput.text.toString()
         prefs.targetFolder = folderInput.text.toString()
         refreshStatus()
@@ -88,7 +92,7 @@ class MainActivity : Activity() {
         warningView.text = when {
             prefs.baseUrl.startsWith("http://") ->
                 getString(R.string.warning_cleartext)
-            prefs.baseUrl.isBlank() || prefs.token.isBlank() ->
+            prefs.baseUrl.isBlank() || prefs.cfClientId.isBlank() || prefs.cfClientSecret.isBlank() ->
                 getString(R.string.warning_incomplete)
             else -> ""
         }

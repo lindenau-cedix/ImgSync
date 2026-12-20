@@ -52,10 +52,23 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:paddingTop="12dp"
-            android:text="@string/token_label" />
+            android:text="@string/cf_client_id_label" />
 
         <EditText
-            android:id="@+id/token"
+            android:id="@+id/cf_client_id"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:importantForAutofill="no"
+            android:inputType="textNoSuggestions" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="12dp"
+            android:text="@string/cf_client_secret_label" />
+
+        <EditText
+            android:id="@+id/cf_client_secret"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:importantForAutofill="no"

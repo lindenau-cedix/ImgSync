@@ -6,10 +6,17 @@ import android.net.Uri
 import android.provider.MediaStore
 import app.imgsync.client.core.MediaItem
 import app.imgsync.client.core.MediaSource
+import app.imgsync.client.core.SourcePaths
 import java.io.FileNotFoundException
 import java.io.InputStream
 
-/** Lists and opens images/videos through MediaStore. */
+/**
+ * Lists and opens images/videos through MediaStore.
+ *
+ * The collections are the synthetic "external" volume, which merges every
+ * attached external storage volume (internal shared storage, SD card, USB), so
+ * no folder or volume is left out.
+ */
 class MediaStoreSource(private val context: Context) : MediaSource {
 
     override fun list(): List<MediaItem> {
@@ -50,9 +57,11 @@ class MediaStoreSource(private val context: Context) : MediaSource {
                 val name = cursor.getString(nameColumn) ?: continue
                 val size = cursor.getLong(sizeColumn)
                 if (size <= 0L) continue
-                // App-private media (caches, stickers, ...) is not user content.
+                // Everything the media store indexed is uploaded, wherever it
+                // lives; only the app-private Android/data and Android/obb
+                // trees (which Android refuses to open for other apps) are left.
                 val path = cursor.getString(pathColumn).orEmpty()
-                if (path.startsWith("Android/")) continue
+                if (!SourcePaths.isUserMedia(path)) continue
 
                 val id = cursor.getLong(idColumn)
                 val mtime = cursor.getLong(mtimeColumn)

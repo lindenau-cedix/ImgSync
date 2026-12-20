@@ -28,6 +28,10 @@ MAX_LIST_LIMIT = 5000
 DEFAULT_LIST_LIMIT = 500
 MAX_FILENAME_BYTES = 200
 
+# Cloudflare Access adds this header to every request it forwards to the
+# origin, whatever the client authenticated with (service token, SSO, cookie).
+CLOUDFLARE_JWT_HEADER = "Cf-Access-Jwt-Assertion"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
     id            TEXT PRIMARY KEY,
@@ -66,11 +70,12 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, handler, *, data_dir, token, delete_on_ack,
-                 max_upload_bytes, verbose):
+    def __init__(self, addr, handler, *, data_dir, token, require_cloudflare,
+                 delete_on_ack, max_upload_bytes, verbose):
         super().__init__(addr, handler)
         self.data_dir = data_dir
         self.token = token
+        self.require_cloudflare = require_cloudflare
         self.delete_on_ack = delete_on_ack
         self.max_upload_bytes = max_upload_bytes
         self.verbose = verbose
@@ -124,9 +129,15 @@ class _Handler(BaseHTTPRequestHandler):
         return urlsplit(self.path).path.rstrip("/") or "/"
 
     def _authorized(self) -> bool:
-        supplied = self.headers.get("Authorization", "").encode()
-        expected = f"Bearer {self.srv.token}".encode()
-        return hmac.compare_digest(supplied, expected)
+        srv = self.srv
+        if srv.token:
+            supplied = self.headers.get("Authorization", "").encode()
+            expected = f"Bearer {srv.token}".encode()
+            if not hmac.compare_digest(supplied, expected):
+                return False
+        if srv.require_cloudflare and not self.headers.get(CLOUDFLARE_JWT_HEADER):
+            return False
+        return True
 
     def _send_bytes(self, status: int, body: bytes, content_type: str,
                     extra_headers: dict | None = None) -> None:
@@ -401,24 +412,37 @@ def create_server(
     port: int,
     *,
     data_dir: str,
-    token: str,
+    token: str = "",
+    require_cloudflare: bool = False,
     delete_on_ack: bool = True,
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
     verbose: bool = False,
 ) -> ThreadingHTTPServer:
-    """Builds (but does not start) a relay server bound to host:port."""
-    if not token:
-        raise ValueError("a non-empty token is required")
+    """Builds (but does not start) a relay server bound to host:port.
+
+    With an empty token the relay checks nobody itself and serves whatever
+    reaches it, which is the setup behind Cloudflare Access: the app sends a
+    service token, Access validates it at the edge, and only authenticated
+    requests are forwarded here. require_cloudflare additionally rejects
+    requests without the header Access adds to everything it forwards; it
+    catches traffic that bypassed Access, so keep the origin unreachable
+    from the internet as well.
+    """
     os.makedirs(data_dir, exist_ok=True)
     return _Server(
         (host, port),
         _Handler,
         data_dir=data_dir,
         token=token,
+        require_cloudflare=require_cloudflare,
         delete_on_ack=delete_on_ack,
         max_upload_bytes=max_upload_bytes,
         verbose=verbose,
     )
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -426,18 +450,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=os.environ.get("IMGSYNC_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("IMGSYNC_PORT", "8730")))
     parser.add_argument("--data-dir", default=os.environ.get("IMGSYNC_DATA", "./imgsync-data"))
-    parser.add_argument("--token", default=os.environ.get("IMGSYNC_TOKEN", ""))
+    parser.add_argument("--token", default=os.environ.get("IMGSYNC_TOKEN", ""),
+                        help="bearer token clients must send; leave empty when "
+                             "Cloudflare Access is the gate")
+    parser.add_argument("--require-cloudflare", action="store_true",
+                        default=_env_flag("IMGSYNC_REQUIRE_CLOUDFLARE"),
+                        help=f"reject requests without the {CLOUDFLARE_JWT_HEADER} "
+                             "header that Cloudflare Access adds")
     parser.add_argument("--keep-on-ack", action="store_true",
                         help="keep blobs on the server after a client acks delivery")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
-    if not args.token:
-        parser.error("a token is required (--token or IMGSYNC_TOKEN)")
+    if not args.token and not args.require_cloudflare:
+        print("warning: no token set and Cloudflare not required: every request "
+              "that reaches this port is served. Put Cloudflare Access in front "
+              "and keep the origin unreachable from the internet.", flush=True)
     server = create_server(
         args.host,
         args.port,
         data_dir=args.data_dir,
         token=args.token,
+        require_cloudflare=args.require_cloudflare,
         delete_on_ack=not args.keep_on_ack,
         verbose=args.verbose,
     )

@@ -14,10 +14,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-/** Talks to imgsyncd over HTTP. */
+/** Talks to imgsyncd over HTTP, authenticating with a Cloudflare Access service token. */
 class HttpRemoteStore(
     baseUrl: String,
-    private val token: String,
+    private val clientId: String,
+    private val clientSecret: String,
     private val deviceName: String,
     private val connectTimeoutMs: Int = 30_000,
     private val readTimeoutMs: Int = 120_000,
@@ -30,7 +31,8 @@ class HttpRemoteStore(
     }
 
     init {
-        require(token.isNotBlank()) { "token must not be blank" }
+        require(clientId.isNotBlank()) { "Cloudflare Client ID must not be blank" }
+        require(clientSecret.isNotBlank()) { "Cloudflare Client Secret must not be blank" }
     }
 
     override fun upload(item: MediaItem, input: InputStream): UploadResult {
@@ -118,8 +120,14 @@ class HttpRemoteStore(
         connection.requestMethod = method
         connection.connectTimeout = connectTimeoutMs
         connection.readTimeout = readTimeoutMs
-        connection.setRequestProperty("Authorization", "Bearer $token")
+        // Cloudflare Access checks this service token at the edge; the relay
+        // behind it needs no token of its own.
+        connection.setRequestProperty("CF-Access-Client-Id", clientId)
+        connection.setRequestProperty("CF-Access-Client-Secret", clientSecret)
         connection.setRequestProperty("Accept", "application/json")
+        // A rejected service token can come back as a redirect to the Access
+        // login page; report that instead of following it into an HTML page.
+        connection.instanceFollowRedirects = false
         return connection
     }
 
@@ -135,9 +143,20 @@ class HttpRemoteStore(
         } catch (e: JSONException) {
             ""
         }
-        val message = if (detail.isEmpty()) "HTTP $status" else "HTTP $status: $detail"
+        // Cloudflare answers with HTML, not the relay's JSON, so no detail is
+        // available for what it rejected.
+        val message = when {
+            detail.isNotEmpty() -> "HTTP $status: $detail"
+            status in 300..399 ->
+                "HTTP $status: redirected, most likely to a Cloudflare Access login page — " +
+                    "check the Client ID and Client Secret"
+            status == 401 || status == 403 ->
+                "HTTP $status: rejected — check the Cloudflare Client ID and Client Secret"
+            status == 413 -> "HTTP 413: the file is too large for the server or Cloudflare"
+            else -> "HTTP $status"
+        }
         throw when {
-            status == 401 || status == 403 -> SyncException.Auth(message)
+            status == 401 || status == 403 || status in 300..399 -> SyncException.Auth(message)
             status == 408 || status == 429 || status >= 500 -> SyncException.Transient(message)
             else -> SyncException.Permanent(message)
         }

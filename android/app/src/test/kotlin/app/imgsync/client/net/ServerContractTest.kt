@@ -20,9 +20,14 @@ import java.util.UUID
 /**
  * End-to-end check of the real client against a real imgsyncd.
  *
- * Skipped unless IMGSYNC_E2E_URL and IMGSYNC_E2E_TOKEN are set, e.g.
+ * Skipped unless IMGSYNC_E2E_URL, IMGSYNC_E2E_CLIENT_ID and
+ * IMGSYNC_E2E_CLIENT_SECRET are set, e.g.
  *   ./gradlew :app:testDebugUnitTest \
- *     -PimgsyncE2eUrl=http://127.0.0.1:8730 -PimgsyncE2eToken=secret
+ *     -PimgsyncE2eUrl=http://127.0.0.1:8730 \
+ *     -PimgsyncE2eClientId=abc123.access -PimgsyncE2eClientSecret=secret
+ *
+ * The credentials are the Cloudflare Access service token the app sends; a
+ * relay reached directly simply ignores them.
  *
  * File names and contents are unique per run, so the relay may already hold
  * files (including earlier copies of this test's own uploads) without
@@ -34,11 +39,15 @@ class ServerContractTest {
     val scratch = TemporaryFolder()
 
     private val baseUrl: String? = System.getenv("IMGSYNC_E2E_URL")
-    private val token: String? = System.getenv("IMGSYNC_E2E_TOKEN")
+    private val clientId: String? = System.getenv("IMGSYNC_E2E_CLIENT_ID")
+    private val clientSecret: String? = System.getenv("IMGSYNC_E2E_CLIENT_SECRET")
 
     @Test
     fun media_travels_from_the_uploader_to_the_downloader() {
-        assumeTrue("IMGSYNC_E2E_URL / IMGSYNC_E2E_TOKEN not set", baseUrl != null && token != null)
+        assumeTrue(
+            "IMGSYNC_E2E_URL / IMGSYNC_E2E_CLIENT_ID / IMGSYNC_E2E_CLIENT_SECRET not set",
+            baseUrl != null && clientId != null && clientSecret != null,
+        )
 
         val runId = UUID.randomUUID().toString().substring(0, 8)
         val photoName = "IMG_$runId.jpg"
@@ -51,7 +60,7 @@ class ServerContractTest {
         )
         val source = FakeMediaSource(items, mapOf("image:1" to photo, "video:2" to clip))
         val uploaderState = FakeState()
-        val uploaderRemote = HttpRemoteStore(baseUrl!!, token!!, "nosync-phone")
+        val uploaderRemote = HttpRemoteStore(baseUrl!!, clientId!!, clientSecret!!, "nosync-phone")
 
         val upload = Uploader(source, uploaderRemote, uploaderState).runOnce()
 
@@ -62,7 +71,7 @@ class ServerContractTest {
 
         val sink = RecordingSink()
         val downloaderState = FakeState()
-        val downloaderRemote = HttpRemoteStore(baseUrl, token, "google-phone")
+        val downloaderRemote = HttpRemoteStore(baseUrl, clientId, clientSecret, "google-phone")
         val downloader = Downloader(downloaderRemote, sink, downloaderState, scratch.root.toPath())
 
         val download = downloader.runOnce(batchSize = 5000)

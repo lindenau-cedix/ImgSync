@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import imgsyncd  # noqa: E402
 
 TOKEN = "s3cr3t-token"
+_UNSET = object()
 
 
 class ServerTestCase(unittest.TestCase):
@@ -28,6 +29,8 @@ class ServerTestCase(unittest.TestCase):
 
     delete_on_ack = True
     max_upload_bytes = imgsyncd.DEFAULT_MAX_UPLOAD_BYTES
+    token = TOKEN
+    require_cloudflare = False
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -36,7 +39,8 @@ class ServerTestCase(unittest.TestCase):
             "127.0.0.1",
             0,
             data_dir=self.data_dir,
-            token=TOKEN,
+            token=self.token,
+            require_cloudflare=self.require_cloudflare,
             delete_on_ack=self.delete_on_ack,
             max_upload_bytes=self.max_upload_bytes,
         )
@@ -52,11 +56,13 @@ class ServerTestCase(unittest.TestCase):
         self._tmp.cleanup()
 
     # -- helpers ---------------------------------------------------------
-    def request(self, method, path, body=None, headers=None, token=TOKEN):
+    def request(self, method, path, body=None, headers=None, token=_UNSET):
         """Returns (status, headers, body_bytes). Never raises on HTTP errors."""
         url = self.base + path
         req = urllib.request.Request(url, data=body, method=method)
-        if token is not None:
+        if token is _UNSET:
+            token = self.token
+        if token:
             req.add_header("Authorization", f"Bearer {token}")
         for k, v in (headers or {}).items():
             req.add_header(k, v)
@@ -69,7 +75,7 @@ class ServerTestCase(unittest.TestCase):
             finally:
                 e.close()
 
-    def json_request(self, method, path, body=None, headers=None, token=TOKEN):
+    def json_request(self, method, path, body=None, headers=None, token=_UNSET):
         status, hdrs, raw = self.request(method, path, body=body, headers=headers, token=token)
         return status, (json.loads(raw) if raw else None)
 
@@ -98,6 +104,78 @@ class TestAuthAndHealth(ServerTestCase):
 
     def test_health_with_valid_token_reports_ok(self):
         status, payload = self.json_request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+
+
+class TestBehindCloudflareAccess(ServerTestCase):
+    """The relay as it runs behind Cloudflare Access: no token of its own."""
+
+    token = ""
+
+    def test_requests_without_a_token_are_served(self):
+        status, payload = self.json_request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+
+    def test_service_token_headers_do_not_get_in_the_way(self):
+        status, payload = self.json_request(
+            "GET", "/api/stats",
+            headers={"CF-Access-Client-Id": "abc123.access",
+                     "CF-Access-Client-Secret": "shh"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"pending": 0, "pending_bytes": 0, "delivered": 0})
+
+    def test_media_round_trips_without_a_token(self):
+        content = b"photo-bytes"
+        status, up = self.upload("p.jpg", content)
+        self.assertEqual(status, 201)
+        status, _, body = self.request("GET", f"/api/files/{up['id']}/content")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, content)
+
+
+class TestRequireCloudflare(ServerTestCase):
+    """--require-cloudflare: only requests Access forwarded are served."""
+
+    token = ""
+    require_cloudflare = True
+
+    def test_request_without_the_access_header_is_rejected(self):
+        status, _ = self.json_request("GET", "/api/health")
+        self.assertEqual(status, 401)
+
+    def test_request_with_the_access_header_is_served(self):
+        status, payload = self.json_request(
+            "GET", "/api/health",
+            headers={imgsyncd.CLOUDFLARE_JWT_HEADER: "header.payload.signature"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+
+
+class TestTokenAndCloudflare(ServerTestCase):
+    """Both checks apply when a token and --require-cloudflare are combined."""
+
+    require_cloudflare = True
+
+    def test_token_alone_is_not_enough(self):
+        status, _ = self.json_request("GET", "/api/health")
+        self.assertEqual(status, 401)
+
+    def test_header_alone_is_not_enough(self):
+        status, _ = self.json_request(
+            "GET", "/api/health", token=None,
+            headers={imgsyncd.CLOUDFLARE_JWT_HEADER: "header.payload.signature"},
+        )
+        self.assertEqual(status, 401)
+
+    def test_token_and_header_are_served(self):
+        status, payload = self.json_request(
+            "GET", "/api/health",
+            headers={imgsyncd.CLOUDFLARE_JWT_HEADER: "header.payload.signature"},
+        )
         self.assertEqual(status, 200)
         self.assertEqual(payload, {"ok": True})
 

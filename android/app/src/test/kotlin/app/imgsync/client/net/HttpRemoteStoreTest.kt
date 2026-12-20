@@ -35,8 +35,11 @@ class HttpRemoteStoreTest {
         server.shutdown()
     }
 
-    private fun store(url: String = baseUrl, token: String = "t0ken") =
-        HttpRemoteStore(url, token, "phone-a")
+    private fun store(
+        url: String = baseUrl,
+        clientId: String = "abc123.access",
+        clientSecret: String = "s3cret",
+    ) = HttpRemoteStore(url, clientId, clientSecret, "phone-a")
 
     private fun item(
         name: String = "IMG_1.jpg",
@@ -75,7 +78,9 @@ class HttpRemoteStoreTest {
         val request = only()
         assertEquals("POST", request.method)
         assertEquals("/api/files", request.path)
-        assertEquals("Bearer t0ken", request.getHeader("Authorization"))
+        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
+        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
+        assertNull(request.getHeader("Authorization"))
         assertEquals("IMG%20%C3%A4%20%281%29.jpg", request.getHeader("X-Filename"))
         assertEquals("image/jpeg", request.getHeader("X-Mime-Type"))
         assertEquals("1700000123", request.getHeader("X-Mtime-Sec"))
@@ -123,6 +128,30 @@ class HttpRemoteStoreTest {
     }
 
     @Test
+    fun a_cloudflare_html_403_maps_to_an_auth_error_naming_the_credentials() {
+        enqueue(403, "<html><body>Access denied</body></html>")
+
+        val error = assertThrows(SyncException.Auth::class.java) {
+            store().upload(item(), ByteArrayInputStream(payload().readBytes()))
+        }
+        assertTrue(error.message, error.message!!.contains("Client ID"))
+    }
+
+    @Test
+    fun a_redirect_to_the_access_login_page_maps_to_an_auth_error() {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .setHeader("Location", "https://team.cloudflareaccess.com/cdn-cgi/access/login/app"),
+        )
+
+        val error = assertThrows(SyncException.Auth::class.java) { store().pending(10) }
+
+        assertTrue(error.message, error.message!!.contains("302"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun upload_maps_500_to_a_transient_error() {
         enqueue(500, """{"error":"boom"}""")
 
@@ -138,6 +167,16 @@ class HttpRemoteStoreTest {
         assertThrows(SyncException.Permanent::class.java) {
             store().upload(item(), ByteArrayInputStream(payload().readBytes()))
         }
+    }
+
+    @Test
+    fun a_cloudflare_html_413_explains_the_size_limit() {
+        enqueue(413, "<html><body>Request entity too large</body></html>")
+
+        val error = assertThrows(SyncException.Permanent::class.java) {
+            store().upload(item(), ByteArrayInputStream(payload().readBytes()))
+        }
+        assertTrue(error.message, error.message!!.contains("too large"))
     }
 
     @Test
@@ -169,7 +208,10 @@ class HttpRemoteStoreTest {
             ),
             files,
         )
-        assertEquals("/api/files?state=pending&limit=50", only().path)
+        val request = only()
+        assertEquals("/api/files?state=pending&limit=50", request.path)
+        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
+        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
     }
 
     @Test
@@ -180,7 +222,10 @@ class HttpRemoteStoreTest {
             .use { it.readBytes() }
 
         assertArrayEquals(byteArrayOf(7, 8, 9), bytes)
-        assertEquals("/api/files/f1/content", only().path)
+        val request = only()
+        assertEquals("/api/files/f1/content", request.path)
+        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
+        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
     }
 
     @Test
@@ -201,7 +246,9 @@ class HttpRemoteStoreTest {
         val request = only()
         assertEquals("POST", request.method)
         assertEquals("/api/files/f1/ack", request.path)
-        assertEquals("Bearer t0ken", request.getHeader("Authorization"))
+        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
+        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
+        assertNull(request.getHeader("Authorization"))
         assertEquals(0, request.body.size)
     }
 
@@ -225,11 +272,22 @@ class HttpRemoteStoreTest {
 
     @Test
     fun a_base_url_without_a_scheme_is_rejected() {
-        assertThrows(IllegalArgumentException::class.java) { HttpRemoteStore("vps.example.com", "t", "d") }
+        assertThrows(IllegalArgumentException::class.java) {
+            HttpRemoteStore("vps.example.com", "id", "secret", "d")
+        }
     }
 
     @Test
-    fun a_blank_token_is_rejected() {
-        assertThrows(IllegalArgumentException::class.java) { HttpRemoteStore(baseUrl, "  ", "d") }
+    fun a_blank_client_id_is_rejected() {
+        assertThrows(IllegalArgumentException::class.java) {
+            HttpRemoteStore(baseUrl, "  ", "secret", "d")
+        }
+    }
+
+    @Test
+    fun a_blank_client_secret_is_rejected() {
+        assertThrows(IllegalArgumentException::class.java) {
+            HttpRemoteStore(baseUrl, "id.access", "  ", "d")
+        }
     }
 }

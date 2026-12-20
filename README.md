@@ -26,23 +26,54 @@ container or directly.
 ### Docker Compose
 
 ```bash
-cp server/.env.example .env        # then put a real token in it
+cp server/.env.example .env        # then edit it
 docker compose up -d --build
 docker compose ps                  # imgsync should show (healthy)
 ```
 
 - The container runs as an unprivileged user, keeps its SQLite index and blobs
   in the `imgsync-data` volume, and publishes `127.0.0.1:8730` on the host only.
-- `IMGSYNC_TOKEN` is required; Compose refuses to start without it. The same
-  token goes into the Android app.
+- `IMGSYNC_TOKEN` is optional. Leave it empty behind Cloudflare Access: the app
+  authenticates with a Cloudflare service token, and the relay serves whatever
+  Access forwards. Set it to a long random string only when nothing else is in
+  front — the Android app does not send a bearer token.
+- `IMGSYNC_REQUIRE_CLOUDFLARE=1` makes the relay reject requests without the
+  `Cf-Access-Jwt-Assertion` header that Access adds to everything it forwards.
+  It catches traffic that bypassed Access; it does not replace keeping the
+  origin unreachable from the internet.
 - TLS: `docker compose --profile tls up -d` adds a Caddy container that
   terminates HTTPS on 80/443 for `IMGSYNC_DOMAIN` and proxies to the relay.
   It gets a Let's Encrypt certificate on its own for a public domain, and uses
   its internal CA for `localhost`. The Caddyfile is baked into the image, so
   nothing is bind-mounted from the host. Or point your own nginx/Caddy at
-  `127.0.0.1:8730`.
+  `127.0.0.1:8730`. None of this is needed when Cloudflare is the front door.
 - Blobs are deleted once the Google profile acks delivery. Add
   `--keep-on-ack` to the container command if you want the VPS to keep a copy.
+
+### Cloudflare Access
+
+The app authenticates with a Cloudflare Access **service token** — a Client ID
+and a Client Secret — on every request. Access checks it at the edge, and the
+relay behind it needs no token of its own.
+
+1. Zero Trust → **Access controls → Applications → Add an application →
+   Self-hosted and private → Add public hostname**, with the same hostname you
+   put in the app's *Server URL* (`photos.example.com`).
+2. Add a policy whose action is **Service Auth**. An *Allow* policy would send
+   the app to an identity-provider login page instead.
+3. Zero Trust → **Access controls → Service credentials → Service Tokens →
+   Create Service Token**. Copy the Client ID and the Client Secret; the secret
+   is shown once.
+4. Put both into the app, in both profiles.
+5. Point Cloudflare at the relay. A Cloudflare Tunnel published application to
+   `http://127.0.0.1:8730` is the simplest, because the origin then has no
+   public port at all. With a proxied DNS record instead, firewall the origin
+   so only Cloudflare can reach it.
+
+Requests Access rejects never reach the relay; the app reports them as an
+authentication failure ("check the Client ID and Client Secret"). Cloudflare
+also caps the size of a single request body (the limit depends on the plan), so
+a file over it comes back as `413` and the uploader skips that file.
 
 ### Without Docker (systemd)
 
@@ -51,14 +82,20 @@ sudo install -d /opt/imgsync /var/lib/imgsync
 sudo cp server/imgsyncd.py /opt/imgsync/
 sudo useradd --system --home /var/lib/imgsync --shell /usr/sbin/nologin imgsync
 sudo chown -R imgsync:imgsync /var/lib/imgsync
-sudo sh -c 'umask 077; echo "IMGSYNC_TOKEN=$(openssl rand -hex 32)" > /etc/imgsync.env'
+sudo sh -c 'umask 077; echo "IMGSYNC_REQUIRE_CLOUDFLARE=1" > /etc/imgsync.env'
 sudo cp server/imgsync.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now imgsync
 ```
 
-`imgsyncd` listens on 127.0.0.1:8730 and expects TLS from a reverse proxy, so
-photos and the token never cross the internet in the clear. Minimal Caddy
-config (`server/Caddyfile.example`):
+Behind Cloudflare Access that is the whole configuration. Without it, put
+`IMGSYNC_TOKEN=$(openssl rand -hex 32)` in `/etc/imgsync.env` instead and
+remember that the app no longer sends a token, so it cannot reach a relay that
+requires one.
+
+`imgsyncd` listens on 127.0.0.1:8730 and expects TLS from whatever is in front
+(Cloudflare, or a reverse proxy), so photos and credentials never cross the
+internet in the clear. Minimal Caddy config (`server/Caddyfile.example`), for
+when Cloudflare is not the front door:
 
 ```
 photos.example.com {
@@ -68,7 +105,9 @@ photos.example.com {
 
 ### API
 
-All routes need `Authorization: Bearer <token>`.
+With `IMGSYNC_TOKEN` set, all routes need `Authorization: Bearer <token>` (the
+Android app does not send one). With no token the relay serves every request
+that reaches it, which is the setup behind Cloudflare Access.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -98,7 +137,8 @@ In each profile open ImgSync and set:
 | --- | --- | --- |
 | Mode | Uploader | Downloader |
 | Server URL | `https://photos.example.com` | same |
-| Token | from `/etc/imgsync.env` | same |
+| Cloudflare Client ID | service token Client ID | same |
+| Cloudflare Client Secret | service token Client Secret | same |
 | Device name | e.g. `phone-nosync` | e.g. `phone-google` |
 | Download folder | – | `DCIM/Camera` (default) |
 
@@ -107,8 +147,14 @@ installed, so check it matches the profile you are in.
 
 Uploader: scans MediaStore for images and videos it has not uploaded yet
 (tracked per file size + modification time, so edits are re-sent), oldest
-first, and streams them to the server. App-private media under `Android/` is
-skipped.
+first, and streams them to the server. Nothing is filtered by folder or by
+storage volume: the query runs against MediaStore's synthetic "external"
+volume, which merges internal shared storage, the SD card and USB drives, so
+`DCIM`, `Pictures`, `Movies`, `Download` and other apps' shared media (WhatsApp
+and Telegram under `Android/media/...`) all go up. Only `Android/data` and
+`Android/obb` are left out, because Android refuses to open those for other
+apps. Media that MediaStore has not indexed (folders with a `.nomedia` file,
+hidden folders) is invisible to any app and cannot be uploaded.
 
 Downloader: pulls everything pending, verifies the SHA-256 against the
 server's value, writes it into shared storage through MediaStore with the
@@ -135,8 +181,9 @@ MediaStore only accepts those roots.
   googleless profile until you delete them there.
 - **Full media access is required.** Android 14's "selected photos" grant is
   not enough for the uploader; choose "Allow all".
-- **The token is stored in SharedPreferences**, unencrypted. Use a device
-  screen lock; do not reuse a valuable password as the token.
+- **The Cloudflare Client Secret is stored in SharedPreferences**, unencrypted.
+  Use a device screen lock, scope the service token to this one Access
+  application, and revoke it in Zero Trust if a phone goes missing.
 - **`http://` is accepted** for testing on a trusted network only; the app
   warns when you use it.
 - If the app is killed between writing a file and recording it, the next run
@@ -152,15 +199,18 @@ python3 -m unittest discover -s server/tests -t server
 # Android core + HTTP client
 cd android && ./gradlew :app:testDebugUnitTest
 
-# end-to-end: real client code against a real imgsyncd
-python3 server/imgsyncd.py --port 8730 --data-dir /tmp/imgsync-e2e --token secret &
+# end-to-end: real client code against a real imgsyncd. The relay runs without
+# a token, as behind Cloudflare Access; the credentials are sent, not checked.
+python3 server/imgsyncd.py --port 8730 --data-dir /tmp/imgsync-e2e &
 cd android && ./gradlew :app:testDebugUnitTest \
-  -PimgsyncE2eUrl=http://127.0.0.1:8730 -PimgsyncE2eToken=secret
+  -PimgsyncE2eUrl=http://127.0.0.1:8730 \
+  -PimgsyncE2eClientId=abc123.access -PimgsyncE2eClientSecret=secret
 
 # ...or against the container
-IMGSYNC_TOKEN=secret docker compose up -d --build
+IMGSYNC_TOKEN= IMGSYNC_REQUIRE_CLOUDFLARE=0 docker compose up -d --build
 cd android && ./gradlew :app:testDebugUnitTest \
-  -PimgsyncE2eUrl=http://127.0.0.1:8730 -PimgsyncE2eToken=secret
+  -PimgsyncE2eUrl=http://127.0.0.1:8730 \
+  -PimgsyncE2eClientId=abc123.access -PimgsyncE2eClientSecret=secret
 
 # the relay's own suite, run inside the image (root, because a bind mount from
 # a mode-700 home directory is unreadable for the container user)

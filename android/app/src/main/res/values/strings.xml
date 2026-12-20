@@ -6,13 +6,14 @@
     <string name="mode_downloader">Downloader — fetch what the VPS holds and save it here</string>
     <string name="base_url_label">Server URL</string>
     <string name="base_url_hint">https://photos.example.com</string>
-    <string name="token_label">Token</string>
+    <string name="cf_client_id_label">Cloudflare Client ID</string>
+    <string name="cf_client_secret_label">Cloudflare Client Secret</string>
     <string name="device_label">Device name (shown on the server)</string>
     <string name="folder_label">Download folder (DCIM/Camera is backed up by Google Photos by default)</string>
     <string name="save">Save</string>
     <string name="sync_now">Sync now</string>
     <string name="refresh">Refresh</string>
     <string name="status_label">Last run: %1$s</string>
-    <string name="warning_cleartext">Warning: http:// sends your token and photos unencrypted. Use https:// unless this is a trusted network.</string>
-    <string name="warning_incomplete">Enter the server URL and token to enable syncing.</string>
+    <string name="warning_cleartext">Warning: http:// sends your Cloudflare credentials and photos unencrypted. Use https:// unless this is a trusted network.</string>
+    <string name="warning_incomplete">Enter the server URL, Cloudflare Client ID and Client Secret to enable syncing.</string>
 </resources>

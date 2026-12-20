@@ -1,11 +1,14 @@
 # ImgSync relay — docker compose stack.
 #
-#   cp server/.env.example .env      # then edit the token
+#   cp server/.env.example .env      # then edit it
 #   docker compose up -d --build
 #
-# The relay listens on 127.0.0.1:8730 of the host. Put a TLS proxy in front of
-# it (the bundled caddy service, or your own nginx) so the token and the photos
-# never cross the internet unencrypted.
+# The relay listens on 127.0.0.1:8730 of the host. Put Cloudflare Access in
+# front of it (a tunnel pointing at that port, or a proxied DNS record) and the
+# app authenticates with a Cloudflare service token; the relay itself then
+# needs no IMGSYNC_TOKEN. Without Cloudflare, set IMGSYNC_TOKEN and a TLS proxy
+# (the bundled caddy service, or your own nginx) so the photos never cross the
+# internet unencrypted.
 services:
   imgsync:
     build:
@@ -14,7 +17,8 @@ services:
     container_name: imgsync
     restart: unless-stopped
     environment:
-      IMGSYNC_TOKEN: ${IMGSYNC_TOKEN:?set IMGSYNC_TOKEN in .env or the environment}
+      IMGSYNC_TOKEN: ${IMGSYNC_TOKEN:-}
+      IMGSYNC_REQUIRE_CLOUDFLARE: ${IMGSYNC_REQUIRE_CLOUDFLARE:-0}
       IMGSYNC_DATA: /data
       IMGSYNC_HOST: 0.0.0.0
       IMGSYNC_PORT: "8730"
@@ -29,10 +33,13 @@ services:
         - -c
         - |
           import os, sys, urllib.request
-          request = urllib.request.Request(
-              "http://127.0.0.1:8730/api/health",
-              headers={"Authorization": "Bearer " + os.environ["IMGSYNC_TOKEN"]},
-          )
+          headers = {}
+          token = os.environ.get("IMGSYNC_TOKEN", "")
+          if token:
+              headers["Authorization"] = "Bearer " + token
+          if os.environ.get("IMGSYNC_REQUIRE_CLOUDFLARE", "").strip().lower() in ("1", "true", "yes", "on"):
+              headers["Cf-Access-Jwt-Assertion"] = "healthcheck"
+          request = urllib.request.Request("http://127.0.0.1:8730/api/health", headers=headers)
           sys.exit(0 if urllib.request.urlopen(request, timeout=3).status == 200 else 1)
       interval: 30s
       timeout: 5s

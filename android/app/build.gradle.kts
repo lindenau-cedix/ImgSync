@@ -46,9 +46,11 @@ android {
             }
             // Lets the contract test reach a real imgsyncd (see ServerContractTest).
             val e2eUrl = (findProperty("imgsyncE2eUrl") as String?) ?: System.getenv("IMGSYNC_E2E_URL")
-            val e2eToken = (findProperty("imgsyncE2eToken") as String?) ?: System.getenv("IMGSYNC_E2E_TOKEN")
+            val e2eClientId = (findProperty("imgsyncE2eClientId") as String?) ?: System.getenv("IMGSYNC_E2E_CLIENT_ID")
+            val e2eClientSecret = (findProperty("imgsyncE2eClientSecret") as String?) ?: System.getenv("IMGSYNC_E2E_CLIENT_SECRET")
             if (e2eUrl != null) it.environment("IMGSYNC_E2E_URL", e2eUrl)
-            if (e2eToken != null) it.environment("IMGSYNC_E2E_TOKEN", e2eToken)
+            if (e2eClientId != null) it.environment("IMGSYNC_E2E_CLIENT_ID", e2eClientId)
+            if (e2eClientSecret != null) it.environment("IMGSYNC_E2E_CLIENT_SECRET", e2eClientSecret)
         }
     }
 }

@@ -59,7 +59,7 @@ sealed class SyncException(message: String, cause: Throwable? = null) : Exceptio
     /** The server rejected this one item: skip it and carry on. */
     class Permanent(message: String, cause: Throwable? = null) : SyncException(message, cause)
 
-    /** Token or URL is wrong: stop and tell the user. */
+    /** Credentials or URL are wrong: stop and tell the user. */
     class Auth(message: String) : SyncException(message)
 }
 
@@ -70,7 +70,7 @@ data class UploadReport(
     /** Candidates that were not looked at in this run. */
     val remaining: Int,
     val error: String? = null,
-    /** The server rejected the token: retrying will not help. */
+    /** The server rejected the credentials: retrying will not help. */
     val authFailed: Boolean = false,
 ) {
     val aborted: Boolean get() = error != null
@@ -86,7 +86,7 @@ data class DownloadReport(
     /** Pending files that were not looked at in this run. */
     val remaining: Int,
     val error: String? = null,
-    /** The server rejected the token: retrying will not help. */
+    /** The server rejected the credentials: retrying will not help. */
     val authFailed: Boolean = false,
 ) {
     val aborted: Boolean get() = error != null
