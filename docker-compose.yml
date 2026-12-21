@@ -3,12 +3,13 @@
 #   cp server/.env.example .env      # then edit it
 #   docker compose up -d --build
 #
-# The relay listens on 127.0.0.1:8730 of the host. Put Cloudflare Access in
-# front of it (a tunnel pointing at that port, or a proxied DNS record) and the
-# app authenticates with a Cloudflare service token; the relay itself then
-# needs no IMGSYNC_TOKEN. Without Cloudflare, set IMGSYNC_TOKEN and a TLS proxy
-# (the bundled caddy service, or your own nginx) so the photos never cross the
-# internet unencrypted.
+# The relay listens on 127.0.0.1:8730 of the host and uploads what it receives
+# to Google Photos. Put Cloudflare Access in front of it (a tunnel pointing at
+# that port, or a proxied DNS record) and the app authenticates with a
+# Cloudflare service token; the relay itself then needs no IMGSYNC_TOKEN.
+# Without Cloudflare, set IMGSYNC_TOKEN and a TLS proxy (the bundled caddy
+# service, or your own nginx) so the photos never cross the internet
+# unencrypted.
 services:
   imgsync:
     build:
@@ -19,6 +20,10 @@ services:
     environment:
       IMGSYNC_TOKEN: ${IMGSYNC_TOKEN:-}
       IMGSYNC_REQUIRE_CLOUDFLARE: ${IMGSYNC_REQUIRE_CLOUDFLARE:-0}
+      IMGSYNC_GOOGLE_CLIENT_ID: ${IMGSYNC_GOOGLE_CLIENT_ID:-}
+      IMGSYNC_GOOGLE_CLIENT_SECRET: ${IMGSYNC_GOOGLE_CLIENT_SECRET:-}
+      IMGSYNC_GOOGLE_REFRESH_TOKEN: ${IMGSYNC_GOOGLE_REFRESH_TOKEN:-}
+      IMGSYNC_GOOGLE_ALBUM_ID: ${IMGSYNC_GOOGLE_ALBUM_ID:-}
       IMGSYNC_DATA: /data
       IMGSYNC_HOST: 0.0.0.0
       IMGSYNC_PORT: "8730"

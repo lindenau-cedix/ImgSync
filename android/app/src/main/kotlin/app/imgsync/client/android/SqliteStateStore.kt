@@ -6,7 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import app.imgsync.client.core.SyncState
 
-/** Remembers what has been uploaded / delivered so runs stay idempotent. */
+/** Remembers what has been uploaded so runs stay idempotent. */
 class SqliteStateStore(context: Context) : SyncState {
 
     private val helper = Helper(context)
@@ -21,20 +21,6 @@ class SqliteStateStore(context: Context) : SyncState {
                 put("key", key)
                 put("remote_id", remoteId)
                 put("uploaded_at", System.currentTimeMillis())
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
-    }
-
-    override fun isDelivered(id: String): Boolean = exists("delivered", "id", id)
-
-    override fun markDelivered(id: String) {
-        helper.writableDatabase.insertWithOnConflict(
-            "delivered",
-            null,
-            ContentValues().apply {
-                put("id", id)
-                put("delivered_at", System.currentTimeMillis())
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
@@ -58,9 +44,6 @@ class SqliteStateStore(context: Context) : SyncState {
             db.execSQL(
                 "CREATE TABLE uploaded (" +
                     "key TEXT PRIMARY KEY, remote_id TEXT NOT NULL, uploaded_at INTEGER NOT NULL)",
-            )
-            db.execSQL(
-                "CREATE TABLE delivered (id TEXT PRIMARY KEY, delivered_at INTEGER NOT NULL)",
             )
         }
 

@@ -1,20 +1,16 @@
 package app.imgsync.client.net
 
-import app.imgsync.client.core.Downloader
 import app.imgsync.client.core.FakeMediaSource
 import app.imgsync.client.core.FakeState
 import app.imgsync.client.core.MediaItem
-import app.imgsync.client.core.RecordingSink
 import app.imgsync.client.core.Uploader
-import org.junit.Assert.assertArrayEquals
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 
 /**
@@ -27,7 +23,8 @@ import java.util.UUID
  *     -PimgsyncE2eClientId=abc123.access -PimgsyncE2eClientSecret=secret
  *
  * The credentials are the Cloudflare Access service token the app sends; a
- * relay reached directly simply ignores them.
+ * relay reached directly simply ignores them. The relay is expected to run
+ * without Google Photos credentials, so what arrives waits there as pending.
  *
  * File names and contents are unique per run, so the relay may already hold
  * files (including earlier copies of this test's own uploads) without
@@ -35,15 +32,12 @@ import java.util.UUID
  */
 class ServerContractTest {
 
-    @get:Rule
-    val scratch = TemporaryFolder()
-
     private val baseUrl: String? = System.getenv("IMGSYNC_E2E_URL")
     private val clientId: String? = System.getenv("IMGSYNC_E2E_CLIENT_ID")
     private val clientSecret: String? = System.getenv("IMGSYNC_E2E_CLIENT_SECRET")
 
     @Test
-    fun media_travels_from_the_uploader_to_the_downloader() {
+    fun media_reaches_the_relay_and_is_not_sent_twice() {
         assumeTrue(
             "IMGSYNC_E2E_URL / IMGSYNC_E2E_CLIENT_ID / IMGSYNC_E2E_CLIENT_SECRET not set",
             baseUrl != null && clientId != null && clientSecret != null,
@@ -59,34 +53,45 @@ class ServerContractTest {
             MediaItem("video:2:${clip.size}:200", "video:2", clipName, "video/mp4", clip.size.toLong(), 200, null),
         )
         val source = FakeMediaSource(items, mapOf("image:1" to photo, "video:2" to clip))
-        val uploaderState = FakeState()
-        val uploaderRemote = HttpRemoteStore(baseUrl!!, clientId!!, clientSecret!!, "nosync-phone")
+        val state = FakeState()
+        val remote = HttpRemoteStore(baseUrl!!, clientId!!, clientSecret!!, "nosync-phone")
 
-        val upload = Uploader(source, uploaderRemote, uploaderState).runOnce()
+        val upload = Uploader(source, remote, state).runOnce()
 
         assertNull(upload.error)
         assertEquals(2, upload.uploaded)
-        val uploaded = uploaderRemote.pending(5000).filter { it.filename == photoName || it.filename == clipName }
-        assertEquals(setOf(photoName, clipName), uploaded.map { it.filename }.toSet())
 
-        val sink = RecordingSink()
-        val downloaderState = FakeState()
-        val downloaderRemote = HttpRemoteStore(baseUrl, clientId, clientSecret, "google-phone")
-        val downloader = Downloader(downloaderRemote, sink, downloaderState, scratch.root.toPath())
+        val pending = pendingOnServer().filter { it.getString("filename") in setOf(photoName, clipName) }
+        assertEquals(setOf(photoName, clipName), pending.map { it.getString("filename") }.toSet())
+        val storedPhoto = pending.first { it.getString("filename") == photoName }
+        assertEquals(photo.size.toLong(), storedPhoto.getLong("size"))
+        assertEquals("image/jpeg", storedPhoto.getString("mime_type"))
+        assertEquals("nosync-phone", storedPhoto.getString("device"))
+        assertEquals(1_699_999_999_000L, storedPhoto.getLong("date_taken_ms"))
+        assertEquals("pending", storedPhoto.getString("state"))
 
-        val download = downloader.runOnce(batchSize = 5000)
+        // The client remembers what it sent: a second pass uploads nothing.
+        val second = Uploader(source, remote, state).runOnce()
 
-        assertNull(download.error)
-        assertEquals(0, download.failed)
-        assertArrayEquals(photo, sink.storedFiles[photoName])
-        assertArrayEquals(clip, sink.storedFiles[clipName])
-        assertTrue(downloaderState.deliveredIds.containsAll(uploaded.map { it.id }))
-
-        // Acked files are gone from the relay and are not fetched again.
-        assertFalse(downloaderRemote.pending(5000).any { it.filename == photoName || it.filename == clipName })
-        val second = downloader.runOnce(batchSize = 5000)
         assertNull(second.error)
-        assertArrayEquals(photo, sink.storedFiles[photoName])
-        assertArrayEquals(clip, sink.storedFiles[clipName])
+        assertEquals(0, second.uploaded)
+        assertEquals(0, second.remaining)
+    }
+
+    /** Reads the relay's pending listing directly; the app itself never lists. */
+    private fun pendingOnServer(): List<JSONObject> {
+        val connection = URL("$baseUrl/api/files?state=pending&limit=5000").openConnection() as HttpURLConnection
+        connection.setRequestProperty("CF-Access-Client-Id", clientId)
+        connection.setRequestProperty("CF-Access-Client-Secret", clientSecret)
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 30_000
+        try {
+            assertEquals(HttpURLConnection.HTTP_OK, connection.responseCode)
+            val files = JSONObject(connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                .getJSONArray("files")
+            return (0 until files.length()).map { files.getJSONObject(it) }
+        } finally {
+            connection.disconnect()
+        }
     }
 }

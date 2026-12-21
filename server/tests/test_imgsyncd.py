@@ -7,7 +7,10 @@ Run from the repo root:
 import hashlib
 import http.client
 import json
+import errno
 import os
+import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -15,47 +18,86 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import gphotos  # noqa: E402
 import imgsyncd  # noqa: E402
+from tests.fake_google import (  # noqa: E402
+    BATCH_CREATE_PATH,
+    TOKEN_PATH,
+    UPLOAD_PATH,
+    FakeGoogle,
+)
 
 TOKEN = "s3cr3t-token"
 _UNSET = object()
 
 
 class ServerTestCase(unittest.TestCase):
-    """Starts a real imgsyncd on an ephemeral port against a temp data dir."""
+    """Starts a real imgsyncd on an ephemeral port against a temp data dir.
 
-    delete_on_ack = True
-    max_upload_bytes = imgsyncd.DEFAULT_MAX_UPLOAD_BYTES
+    Google Photos is the fake endpoint, reached through the real client. The
+    worker thread is not started: tests call ``worker.run_once()`` so that
+    every step is deterministic.
+    """
+
     token = TOKEN
     require_cloudflare = False
+    max_upload_bytes = imgsyncd.DEFAULT_MAX_UPLOAD_BYTES
+    keep_after_upload = False
+    max_attempts = imgsyncd.DEFAULT_MAX_ATTEMPTS
+    with_google = True
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = self._tmp.name
-        self.server = imgsyncd.create_server(
-            "127.0.0.1",
-            0,
+        self.google = FakeGoogle()
+        self._start_server()
+
+    def _start_server(self, **overrides):
+        options = dict(
             data_dir=self.data_dir,
             token=self.token,
             require_cloudflare=self.require_cloudflare,
-            delete_on_ack=self.delete_on_ack,
             max_upload_bytes=self.max_upload_bytes,
+            keep_after_upload=self.keep_after_upload,
+            max_attempts=self.max_attempts,
+            start_worker=False,
+            google_client=self._google_client() if self.with_google else None,
         )
+        options.update(overrides)
+        self.server = imgsyncd.create_server("127.0.0.1", 0, **options)
         self.port = self.server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self.thread.start()
+
+    def _google_client(self):
+        return gphotos.GooglePhotosClient(
+            "client-id",
+            "client-secret",
+            "refresh-token",
+            upload_url=self.google.upload_url,
+            batch_create_url=self.google.batch_create_url,
+            token_url=self.google.token_url,
+        )
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
+        self.google.stop()
         self._tmp.cleanup()
 
     # -- helpers ---------------------------------------------------------
+    @property
+    def worker(self):
+        return self.server.google_worker
+
     def request(self, method, path, body=None, headers=None, token=_UNSET):
         """Returns (status, headers, body_bytes). Never raises on HTTP errors."""
         url = self.base + path
@@ -92,6 +134,24 @@ class ServerTestCase(unittest.TestCase):
             headers["X-Date-Taken-Ms"] = str(date_taken)
         return self.json_request("POST", "/api/files", body=content, headers=headers)
 
+    def blob_path(self, file_id):
+        return os.path.join(self.data_dir, "blobs", file_id)
+
+    def row(self, file_id):
+        with self.server.db() as db:
+            return db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+
+    def make_due(self):
+        """Lets a file whose backoff has not elapsed be picked up again."""
+        with self.server.db() as db:
+            db.execute("UPDATE files SET next_attempt_at = 0")
+
+    def ids_oldest_first(self):
+        with self.server.db() as db:
+            return [r["id"] for r in db.execute(
+                "SELECT id FROM files ORDER BY created_at ASC, rowid ASC"
+            )]
+
 
 class TestAuthAndHealth(ServerTestCase):
     def test_health_requires_a_token(self):
@@ -125,15 +185,12 @@ class TestBehindCloudflareAccess(ServerTestCase):
                      "CF-Access-Client-Secret": "shh"},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(payload, {"pending": 0, "pending_bytes": 0, "delivered": 0})
+        self.assertEqual(payload["pending"], 0)
 
-    def test_media_round_trips_without_a_token(self):
-        content = b"photo-bytes"
-        status, up = self.upload("p.jpg", content)
+    def test_media_is_accepted_without_a_token(self):
+        status, up = self.upload("p.jpg", b"photo-bytes")
         self.assertEqual(status, 201)
-        status, _, body = self.request("GET", f"/api/files/{up['id']}/content")
-        self.assertEqual(status, 200)
-        self.assertEqual(body, content)
+        self.assertTrue(os.path.exists(self.blob_path(up["id"])))
 
 
 class TestRequireCloudflare(ServerTestCase):
@@ -165,10 +222,8 @@ class TestTokenAndCloudflare(ServerTestCase):
         self.assertEqual(status, 401)
 
     def test_header_alone_is_not_enough(self):
-        status, _ = self.json_request(
-            "GET", "/api/health", token=None,
-            headers={imgsyncd.CLOUDFLARE_JWT_HEADER: "header.payload.signature"},
-        )
+        status, _ = self.json_request("GET", "/api/health", token=None,
+                                      headers={imgsyncd.CLOUDFLARE_JWT_HEADER: "x"})
         self.assertEqual(status, 401)
 
     def test_token_and_header_are_served(self):
@@ -180,8 +235,8 @@ class TestTokenAndCloudflare(ServerTestCase):
         self.assertEqual(payload, {"ok": True})
 
 
-class TestUploadAndDownload(ServerTestCase):
-    def test_uploaded_file_appears_in_pending_list_with_metadata(self):
+class TestUpload(ServerTestCase):
+    def test_uploaded_file_waits_in_the_pending_list_with_metadata(self):
         content = b"\xff\xd8\xff\xe0 fake jpeg" * 10
         status, payload = self.upload(
             "IMG_0001.jpg",
@@ -208,76 +263,16 @@ class TestUploadAndDownload(ServerTestCase):
         self.assertEqual(entry["mtime_sec"], 1700000123)
         self.assertEqual(entry["date_taken_ms"], 1699999999000)
         self.assertEqual(entry["device"], "nosync-user")
-
-    def test_download_returns_the_exact_uploaded_bytes(self):
-        content = bytes(range(256)) * 512
-        _, payload = self.upload("clip.mp4", content, mime="video/mp4")
-        file_id = payload["id"]
-
-        status, headers, body = self.request("GET", f"/api/files/{file_id}/content")
-        self.assertEqual(status, 200)
-        self.assertEqual(body, content)
-        self.assertEqual(headers["Content-Length"], str(len(content)))
-        self.assertEqual(headers["X-Sha256"], hashlib.sha256(content).hexdigest())
+        self.assertEqual(entry["state"], "pending")
+        self.assertEqual(entry["attempts"], 0)
+        self.assertIsNone(entry["error"])
+        self.assertIsNone(entry["google_media_id"])
 
     def test_pending_list_is_oldest_first(self):
         _, first = self.upload("a.jpg", b"aaaa")
         _, second = self.upload("b.jpg", b"bbbb")
         _, listing = self.json_request("GET", "/api/files?state=pending")
         self.assertEqual([f["id"] for f in listing["files"]], [first["id"], second["id"]])
-
-
-class TestDelivery(ServerTestCase):
-    def test_ack_marks_delivered_and_removes_the_blob(self):
-        content = b"photo-bytes"
-        _, up = self.upload("p.jpg", content)
-        file_id = up["id"]
-        blob = os.path.join(self.data_dir, "blobs", file_id)
-        self.assertTrue(os.path.exists(blob))
-
-        status, payload = self.json_request("POST", f"/api/files/{file_id}/ack", body=b"")
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["state"], "delivered")
-        self.assertTrue(payload["deleted"])
-        self.assertFalse(os.path.exists(blob))
-
-        _, pending = self.json_request("GET", "/api/files?state=pending")
-        self.assertEqual(pending["count"], 0)
-        _, delivered = self.json_request("GET", "/api/files?state=delivered")
-        self.assertEqual(delivered["count"], 1)
-        self.assertEqual(delivered["files"][0]["id"], file_id)
-
-        status, _, _ = self.request("GET", f"/api/files/{file_id}/content")
-        self.assertEqual(status, 410)
-
-    def test_ack_can_keep_the_blob(self):
-        _, up = self.upload("p.jpg", b"keep-me")
-        file_id = up["id"]
-        status, payload = self.json_request(
-            "POST", f"/api/files/{file_id}/ack",
-            body=json.dumps({"delete": False}).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(status, 200)
-        self.assertFalse(payload["deleted"])
-        self.assertTrue(os.path.exists(os.path.join(self.data_dir, "blobs", file_id)))
-        status, _, body = self.request("GET", f"/api/files/{file_id}/content")
-        self.assertEqual(status, 200)
-        self.assertEqual(body, b"keep-me")
-
-    def test_ack_of_unknown_id_is_404(self):
-        status, _ = self.json_request("POST", "/api/files/deadbeef/ack", body=b"")
-        self.assertEqual(status, 404)
-
-    def test_ack_is_idempotent(self):
-        _, up = self.upload("p.jpg", b"twice")
-        file_id = up["id"]
-        first = self.json_request("POST", f"/api/files/{file_id}/ack", body=b"")[1]
-        status, second = self.json_request("POST", f"/api/files/{file_id}/ack", body=b"")
-        self.assertEqual(status, 200)
-        self.assertEqual(second["state"], "delivered")
-        self.assertFalse(second["deleted"])
-        self.assertTrue(first["deleted"])
 
     def test_duplicate_upload_reuses_the_pending_file(self):
         content = b"same-bytes"
@@ -289,25 +284,282 @@ class TestDelivery(ServerTestCase):
         _, listing = self.json_request("GET", "/api/files?state=pending")
         self.assertEqual(listing["count"], 1)
 
-    def test_reupload_after_delivery_becomes_pending_again(self):
+    def test_bytes_already_in_google_photos_are_reported_as_a_duplicate(self):
         content = b"round-trip"
         _, first = self.upload("one.jpg", content)
-        self.json_request("POST", f"/api/files/{first['id']}/ack", body=b"")
+        self.assertTrue(self.worker.run_once())
+
         status, second = self.upload("one.jpg", content)
+
+        self.assertEqual(status, 200)
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(1, len(self.google.upload_requests))
+
+    def test_a_file_google_rejected_can_be_uploaded_again(self):
+        content = b"retry-me"
+        self.google.queue_error(UPLOAD_PATH, 400, "Failed to upload: unsupported file type")
+        _, first = self.upload("one.jpg", content)
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual("failed", self.row(first["id"])["state"])
+
+        status, second = self.upload("one.jpg", content)
+
         self.assertEqual(status, 201)
         self.assertFalse(second["duplicate"])
         self.assertNotEqual(second["id"], first["id"])
 
 
-class TestKeepOnAck(ServerTestCase):
-    delete_on_ack = False
+class TestGooglePhotosUpload(ServerTestCase):
+    def test_a_pending_file_reaches_google_photos_and_its_blob_is_dropped(self):
+        content = bytes(range(256)) * 64
+        _, up = self.upload("IMG_0001.jpg", content, mime="image/jpeg")
+        file_id = up["id"]
+        self.assertTrue(os.path.exists(self.blob_path(file_id)))
 
-    def test_server_config_keeps_blobs_by_default(self):
+        self.assertTrue(self.worker.run_once())
+
+        # The bytes Google received are the uploaded ones.
+        self.assertEqual(1, len(self.google.upload_requests))
+        sent = self.google.upload_requests[0]
+        self.assertEqual(content, sent["body"])
+        self.assertEqual("image/jpeg", sent["headers"]["x-goog-upload-content-type"])
+        created = self.google.create_requests[0]["json"]
+        self.assertEqual(
+            "IMG_0001.jpg",
+            created["newMediaItems"][0]["simpleMediaItem"]["fileName"],
+        )
+
+        row = self.row(file_id)
+        self.assertEqual("uploaded", row["state"])
+        self.assertEqual("media-1", row["google_media_id"])
+        self.assertIsNone(row["error"])
+        self.assertIsNotNone(row["uploaded_at"])
+        self.assertFalse(os.path.exists(self.blob_path(file_id)))
+
+        _, stats = self.json_request("GET", "/api/stats")
+        self.assertEqual(0, stats["pending"])
+        self.assertEqual(0, stats["pending_bytes"])
+        self.assertEqual(1, stats["uploaded"])
+        self.assertEqual(0, stats["failed"])
+
+    def test_files_are_pushed_oldest_first(self):
+        _, first = self.upload("a.jpg", b"aaaa")
+        _, second = self.upload("b.jpg", b"bbbb")
+
+        self.assertTrue(self.worker.run_once())
+        self.assertTrue(self.worker.run_once())
+
+        self.assertEqual(b"aaaa", self.google.upload_requests[0]["body"])
+        self.assertEqual(b"bbbb", self.google.upload_requests[1]["body"])
+        self.assertEqual("uploaded", self.row(first["id"])["state"])
+        self.assertEqual("uploaded", self.row(second["id"])["state"])
+
+    def test_nothing_is_pushed_when_no_file_is_due(self):
+        self.assertFalse(self.worker.run_once())
+        self.assertEqual(0, len(self.google.upload_requests))
+
+    def test_a_quota_error_keeps_the_file_pending_with_a_backoff(self):
+        _, up = self.upload("p.jpg", b"photo-bytes")
+        self.google.queue_error(UPLOAD_PATH, 429, "Quota exceeded")
+
+        self.assertTrue(self.worker.run_once())
+
+        row = self.row(up["id"])
+        self.assertEqual("pending", row["state"])
+        self.assertEqual(1, row["attempts"])
+        self.assertIn("Quota exceeded", row["error"])
+        self.assertGreater(row["next_attempt_at"], int(time.time() * 1000))
+        self.assertTrue(os.path.exists(self.blob_path(up["id"])))
+
+        # The backoff is respected: the file is not sent again yet.
+        self.assertFalse(self.worker.run_once())
+        self.assertEqual(1, len(self.google.upload_requests))
+
+        # Once the backoff has elapsed the same file goes through.
+        self.make_due()
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual("uploaded", self.row(up["id"])["state"])
+
+    def test_an_item_google_rejects_is_marked_failed(self):
+        self.google.queue(BATCH_CREATE_PATH, 200, {
+            "newMediaItemResults": [
+                {"uploadToken": "t", "status": {"code": 3, "message": "Invalid media item"}}
+            ]
+        })
+        _, up = self.upload("p.jpg", b"photo-bytes")
+
+        self.assertTrue(self.worker.run_once())
+
+        row = self.row(up["id"])
+        self.assertEqual("failed", row["state"])
+        self.assertIn("Invalid media item", row["error"])
+        self.assertEqual(1, row["attempts"])
+        # Nothing more is sent for a failed file.
+        self.assertFalse(self.worker.run_once())
+
+    def test_a_revoked_refresh_token_leaves_files_pending(self):
+        _, up = self.upload("p.jpg", b"photo-bytes")
+        self.google.queue(TOKEN_PATH, 400, {"error": "invalid_grant",
+                                            "error_description": "Token has been expired or revoked."})
+        now = time.time()
+        self.worker.clock = lambda: now
+
+        self.assertTrue(self.worker.run_once())
+
+        row = self.row(up["id"])
+        self.assertEqual("pending", row["state"])
+        self.assertEqual(0, row["attempts"])
+        self.assertIn("Token has been expired or revoked", row["error"])
+        self.assertTrue(self.worker.auth_failed)
+        self.assertEqual("auth_failed", self.json_request("GET", "/api/stats")[1]["google_photos"])
+
+        # A new refresh token on the same client is picked up without a restart.
+        now += self.worker.auth_retry_sec
+        self.make_due()
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual("uploaded", self.row(up["id"])["state"])
+        self.assertFalse(self.worker.auth_failed)
+        self.assertEqual("configured", self.json_request("GET", "/api/stats")[1]["google_photos"])
+
+    def test_a_revoked_refresh_token_stops_the_worker_from_trying_more_files(self):
+        self.upload("a.jpg", b"aaaa")
+        self.upload("b.jpg", b"bbbb")
+        self.google.queue(TOKEN_PATH, 400, {"error": "invalid_grant"})
+        now = time.time()
+        self.worker.clock = lambda: now
+
+        self.assertTrue(self.worker.run_once())
+
+        # The second file is not even looked at until the wait has passed, so a
+        # dead token costs one request per wait, not one per queued file.
+        self.assertFalse(self.worker.run_once())
+        self.assertEqual(1, len(self.google.token_requests))
+        self.assertEqual("pending", self.row(self.ids_oldest_first()[0])["state"])
+
+        # After the wait the queue is tried again, starting with the oldest file.
+        now += self.worker.auth_retry_sec
+        self.make_due()
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual("uploaded", self.row(self.ids_oldest_first()[0])["state"])
+
+    def test_a_missing_blob_is_failed_without_calling_google(self):
+        _, up = self.upload("p.jpg", b"photo-bytes")
+        os.unlink(self.blob_path(up["id"]))
+
+        self.assertTrue(self.worker.run_once())
+
+        row = self.row(up["id"])
+        self.assertEqual("failed", row["state"])
+        self.assertIn("no longer on the server", row["error"])
+        self.assertEqual(0, len(self.google.upload_requests))
+
+    def test_the_worker_thread_pushes_uploads_in_the_background(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self._start_server(start_worker=True, poll_interval=0.05)
+        _, up = self.upload("p.jpg", b"photo-bytes")
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if self.row(up["id"])["state"] == "uploaded":
+                break
+            time.sleep(0.05)
+
+        self.assertEqual("uploaded", self.row(up["id"])["state"])
+        self.assertEqual(b"photo-bytes", self.google.upload_requests[0]["body"])
+
+
+class TestAttemptLimit(ServerTestCase):
+    max_attempts = 3
+
+    def test_a_file_is_failed_after_the_attempt_limit(self):
+        _, up = self.upload("p.jpg", b"photo-bytes")
+        for _ in range(4):
+            self.google.queue_error(UPLOAD_PATH, 503, "Backend Error")
+
+        for _ in range(3):
+            self.assertTrue(self.worker.run_once())
+            self.make_due()
+
+        row = self.row(up["id"])
+        self.assertEqual("failed", row["state"])
+        self.assertEqual(3, row["attempts"])
+        self.assertIn("Backend Error", row["error"])
+        self.assertEqual(3, len(self.google.upload_requests))
+        # A failed file is not tried again, however often the worker runs.
+        self.assertFalse(self.worker.run_once())
+
+
+class TestKeepAfterUpload(ServerTestCase):
+    keep_after_upload = True
+
+    def test_the_blob_stays_on_the_server(self):
         _, up = self.upload("p.jpg", b"stay")
-        status, payload = self.json_request("POST", f"/api/files/{up['id']}/ack", body=b"")
-        self.assertEqual(status, 200)
-        self.assertFalse(payload["deleted"])
-        self.assertTrue(os.path.exists(os.path.join(self.data_dir, "blobs", up["id"])))
+
+        self.assertTrue(self.worker.run_once())
+
+        self.assertEqual("uploaded", self.row(up["id"])["state"])
+        self.assertTrue(os.path.exists(self.blob_path(up["id"])))
+
+
+class TestWithoutGoogleCredentials(ServerTestCase):
+    with_google = False
+
+    def test_files_are_stored_and_stay_pending(self):
+        status, up = self.upload("p.jpg", b"photo-bytes")
+        self.assertEqual(status, 201)
+
+        _, stats = self.json_request("GET", "/api/stats")
+
+        self.assertEqual(1, stats["pending"])
+        self.assertEqual("missing", stats["google_photos"])
+        self.assertIsNone(self.server.google_worker)
+        self.assertTrue(os.path.exists(self.blob_path(up["id"])))
+
+
+class TestApi(ServerTestCase):
+    def test_listing_filters_by_state(self):
+        _, first = self.upload("first.jpg", b"first")
+        _, second = self.upload("second.jpg", b"second")
+        _, third = self.upload("third.jpg", b"third")
+        self.assertTrue(self.worker.run_once())  # first.jpg
+        self.assertTrue(self.worker.run_once())  # second.jpg
+        self.google.queue_error(UPLOAD_PATH, 400, "Failed to upload: unsupported file type")
+        self.assertTrue(self.worker.run_once())  # third.jpg
+
+        def ids(state):
+            _, listing = self.json_request("GET", f"/api/files?state={state}")
+            return {f["id"] for f in listing["files"]}
+
+        self.assertEqual(set(), ids("pending"))
+        self.assertEqual({first["id"], second["id"]}, ids("uploaded"))
+        self.assertEqual({third["id"]}, ids("failed"))
+        self.assertEqual({first["id"], second["id"], third["id"]}, ids("all"))
+
+    def test_invalid_state_filter_is_400(self):
+        status, _ = self.json_request("GET", "/api/files?state=banana")
+        self.assertEqual(status, 400)
+
+    def test_limit_caps_the_listing(self):
+        self.upload("a.jpg", b"a")
+        self.upload("b.jpg", b"b")
+        self.upload("c.jpg", b"c")
+        _, listing = self.json_request("GET", "/api/files?state=pending&limit=2")
+        self.assertEqual(listing["count"], 2)
+        self.assertEqual(len(listing["files"]), 2)
+
+    def test_download_and_ack_routes_are_gone(self):
+        _, up = self.upload("p.jpg", b"photo-bytes")
+        status, _, _ = self.request("GET", f"/api/files/{up['id']}/content")
+        self.assertEqual(status, 404)
+        status, _ = self.json_request("POST", f"/api/files/{up['id']}/ack", body=b"")
+        self.assertEqual(status, 404)
+
+    def test_unknown_route_is_404(self):
+        status, _ = self.json_request("GET", "/api/nope")
+        self.assertEqual(status, 404)
 
 
 class TestValidation(ServerTestCase):
@@ -344,7 +596,7 @@ class TestValidation(ServerTestCase):
         self.assertEqual(listing["files"][0]["filename"], "passwd")
 
     def test_percent_encoded_filename_is_decoded(self):
-        status, _ = self.json_request(
+        status, up = self.json_request(
             "POST", "/api/files", body=b"x",
             headers={"X-Filename": "IMG%20%C3%A4%20%281%29.jpg",
                      "X-Mime-Type": "image/jpeg"},
@@ -369,26 +621,6 @@ class TestValidation(ServerTestCase):
         self.assertEqual(listing["count"], 0)
         self.assertEqual(os.listdir(os.path.join(self.data_dir, "tmp")), [])
 
-    def test_unknown_file_download_is_404(self):
-        status, _, _ = self.request("GET", "/api/files/nosuchid/content")
-        self.assertEqual(status, 404)
-
-    def test_unknown_route_is_404(self):
-        status, _ = self.json_request("GET", "/api/nope")
-        self.assertEqual(status, 404)
-
-    def test_invalid_state_filter_is_400(self):
-        status, _ = self.json_request("GET", "/api/files?state=banana")
-        self.assertEqual(status, 400)
-
-    def test_limit_caps_the_listing(self):
-        self.upload("a.jpg", b"a")
-        self.upload("b.jpg", b"b")
-        self.upload("c.jpg", b"c")
-        _, listing = self.json_request("GET", "/api/files?state=pending&limit=2")
-        self.assertEqual(listing["count"], 2)
-        self.assertEqual(len(listing["files"]), 2)
-
 
 class TestSizeLimit(ServerTestCase):
     max_upload_bytes = 10
@@ -401,10 +633,147 @@ class TestSizeLimit(ServerTestCase):
 
 
 class TestStats(ServerTestCase):
-    def test_stats_counts_pending_and_delivered_files(self):
+    def test_stats_counts_pending_uploaded_and_failed_files(self):
         self.upload("a.jpg", b"12345")
-        _, b = self.upload("b.jpg", b"1234567890")
-        self.json_request("POST", f"/api/files/{b['id']}/ack", body=b"")
+        self.google.queue_error(UPLOAD_PATH, 400, "Failed to upload: unsupported file type")
+        self.upload("b.jpg", b"1234567890")
+        self.assertTrue(self.worker.run_once())  # a.jpg, the oldest, goes through
+        self.assertTrue(self.worker.run_once())  # b.jpg is rejected
+
         status, payload = self.json_request("GET", "/api/stats")
+
         self.assertEqual(status, 200)
-        self.assertEqual(payload, {"pending": 1, "pending_bytes": 5, "delivered": 1})
+        self.assertEqual(0, payload["pending"])
+        self.assertEqual(0, payload["pending_bytes"])
+        self.assertEqual(1, payload["uploaded"])
+        self.assertEqual(1, payload["failed"])
+        self.assertEqual("configured", payload["google_photos"])
+
+
+OLD_SCHEMA = """
+CREATE TABLE files (
+    id            TEXT PRIMARY KEY,
+    filename      TEXT NOT NULL,
+    mime_type     TEXT NOT NULL,
+    size          INTEGER NOT NULL,
+    sha256        TEXT NOT NULL,
+    mtime_sec     INTEGER NOT NULL,
+    date_taken_ms INTEGER,
+    device        TEXT NOT NULL,
+    state         TEXT NOT NULL DEFAULT 'pending',
+    created_at    INTEGER NOT NULL,
+    delivered_at  INTEGER
+);
+"""
+
+
+class TestMigration(ServerTestCase):
+    """An index written by the download-era relay keeps working."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = self._tmp.name
+        os.makedirs(os.path.join(self.data_dir, "blobs"))
+        conn = sqlite3.connect(os.path.join(self.data_dir, "index.db"))
+        with conn:
+            conn.executescript(OLD_SCHEMA)
+            conn.execute(
+                "INSERT INTO files VALUES ('old1','done.jpg','image/jpeg',4,'aa',1,NULL,"
+                "'phone','delivered',1000,2000)"
+            )
+            conn.execute(
+                "INSERT INTO files VALUES ('old2','queued.jpg','image/jpeg',6,'bb',2,NULL,"
+                "'phone','pending',1100,NULL)"
+            )
+        conn.close()
+        with open(os.path.join(self.data_dir, "blobs", "old2"), "wb") as out:
+            out.write(b"queued")
+        self.google = FakeGoogle()
+        self._start_server()
+
+    def test_delivered_files_count_as_uploaded_and_queued_files_are_pushed(self):
+        _, listing = self.json_request("GET", "/api/files?state=uploaded")
+        self.assertEqual([f["id"] for f in listing["files"]], ["old1"])
+        self.assertEqual(2000, listing["files"][0]["uploaded_at"])
+
+        self.assertTrue(self.worker.run_once())
+
+        self.assertEqual(b"queued", self.google.upload_requests[0]["body"])
+        self.assertEqual("uploaded", self.row("old2")["state"])
+        self.assertEqual("queued.jpg",
+                         self.google.create_requests[0]["json"]["newMediaItems"][0]
+                         ["simpleMediaItem"]["fileName"])
+
+
+class TestCommandLine(unittest.TestCase):
+    """What an operator puts in the environment reaches the Google client."""
+
+    def run_main(self, env, *argv):
+        created: dict = {}
+
+        class FakeClient:
+            def __init__(self, client_id, client_secret, refresh_token, *, album_id=""):
+                created["client"] = (client_id, client_secret, refresh_token, album_id)
+
+        class FakeServer:
+            def serve_forever(self):
+                pass
+
+            def server_close(self):
+                pass
+
+        def fake_create_server(host, port, **options):
+            created["options"] = options
+            return FakeServer()
+
+        with tempfile.TemporaryDirectory() as data_dir, \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(imgsyncd.gphotos, "GooglePhotosClient", FakeClient), \
+                mock.patch.object(imgsyncd, "create_server", fake_create_server):
+            code = imgsyncd.main(["--host", "127.0.0.1", "--port", "0",
+                                  "--data-dir", data_dir, *argv])
+        self.assertEqual(0, code)
+        return created
+
+    def test_google_credentials_come_from_the_environment(self):
+        created = self.run_main({
+            "IMGSYNC_GOOGLE_CLIENT_ID": "cid",
+            "IMGSYNC_GOOGLE_CLIENT_SECRET": "csecret",
+            "IMGSYNC_GOOGLE_REFRESH_TOKEN": "rtoken",
+            "IMGSYNC_GOOGLE_ALBUM_ID": "album-1",
+        })
+
+        self.assertEqual(("cid", "csecret", "rtoken", "album-1"), created["client"])
+        self.assertIsNotNone(created["options"]["google_client"])
+        self.assertFalse(created["options"]["keep_after_upload"])
+
+    def test_incomplete_credentials_mean_no_google_client(self):
+        created = self.run_main({"IMGSYNC_GOOGLE_CLIENT_ID": "cid"})
+
+        self.assertNotIn("client", created)
+        self.assertIsNone(created["options"]["google_client"])
+
+    def test_keep_after_upload_is_a_flag(self):
+        created = self.run_main({}, "--keep-after-upload")
+
+        self.assertTrue(created["options"]["keep_after_upload"])
+
+
+class TestPortInUse(unittest.TestCase):
+    def test_a_busy_port_is_reported_as_such(self):
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        port = blocker.getsockname()[1]
+        try:
+            with tempfile.TemporaryDirectory() as data_dir:
+                with self.assertRaises(OSError) as caught:
+                    imgsyncd.create_server("127.0.0.1", port, data_dir=data_dir)
+            # The wording differs between C libraries; the errno does not.
+            self.assertEqual(errno.EADDRINUSE, caught.exception.errno)
+        finally:
+            blocker.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

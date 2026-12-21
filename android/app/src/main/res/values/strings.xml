@@ -1,15 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">ImgSync</string>
-    <string name="mode_label">This profile</string>
-    <string name="mode_uploader">Uploader — send this profile\'s photos and videos to the VPS</string>
-    <string name="mode_downloader">Downloader — fetch what the VPS holds and save it here</string>
+    <string name="intro">This profile\'s photos and videos are sent to your server, which uploads them to Google Photos.</string>
     <string name="base_url_label">Server URL</string>
     <string name="base_url_hint">https://photos.example.com</string>
     <string name="cf_client_id_label">Cloudflare Client ID</string>
     <string name="cf_client_secret_label">Cloudflare Client Secret</string>
     <string name="device_label">Device name (shown on the server)</string>
-    <string name="folder_label">Download folder (DCIM/Camera is backed up by Google Photos by default)</string>
     <string name="save">Save</string>
     <string name="sync_now">Sync now</string>
     <string name="refresh">Refresh</string>

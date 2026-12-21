@@ -1,13 +1,12 @@
 package app.imgsync.client.net
 
 import app.imgsync.client.core.MediaItem
-import app.imgsync.client.core.RemoteFile
 import app.imgsync.client.core.RemoteStore
+import app.imgsync.client.core.ServerStatus
 import app.imgsync.client.core.SyncException
 import app.imgsync.client.core.UploadResult
 import org.json.JSONException
 import org.json.JSONObject
-import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -60,56 +59,22 @@ class HttpRemoteStore(
         }
     }
 
-    override fun pending(limit: Int): List<RemoteFile> {
-        val connection = open("GET", "/api/files?state=pending&limit=$limit")
+    override fun status(): ServerStatus {
+        val connection = open("GET", "/api/stats")
         try {
             val status = connection.responseCode
             val body = readResponse(connection, status)
             checkStatus(status, body)
-            val files = parseJson(body).optJSONArray("files") ?: return emptyList()
-            return (0 until files.length()).map { index -> parseFile(files.getJSONObject(index)) }
+            val json = parseJson(body)
+            return ServerStatus(
+                pending = json.getInt("pending"),
+                pendingBytes = json.getLong("pending_bytes"),
+                uploaded = json.getInt("uploaded"),
+                failed = json.getInt("failed"),
+                googlePhotos = json.optString("google_photos", "missing"),
+            )
         } catch (e: IOException) {
-            throw SyncException.Transient("listing pending files failed: ${e.message}", e)
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    override fun download(file: RemoteFile): InputStream {
-        val connection = open("GET", "/api/files/${file.id}/content")
-        try {
-            val status = connection.responseCode
-            if (status != HttpURLConnection.HTTP_OK) {
-                val body = readResponse(connection, status)
-                connection.disconnect()
-                checkStatus(status, body)
-            }
-            return object : FilterInputStream(connection.inputStream) {
-                override fun close() {
-                    try {
-                        super.close()
-                    } finally {
-                        connection.disconnect()
-                    }
-                }
-            }
-        } catch (e: IOException) {
-            connection.disconnect()
-            throw SyncException.Transient("download of ${file.filename} failed: ${e.message}", e)
-        }
-    }
-
-    override fun ack(id: String) {
-        val connection = open("POST", "/api/files/$id/ack")
-        try {
-            connection.doOutput = true
-            connection.setFixedLengthStreamingMode(0)
-            connection.outputStream.close()
-            val status = connection.responseCode
-            val body = readResponse(connection, status)
-            checkStatus(status, body)
-        } catch (e: IOException) {
-            throw SyncException.Transient("ack of $id failed: ${e.message}", e)
+            throw SyncException.Transient("reading the server status failed: ${e.message}", e)
         } finally {
             connection.disconnect()
         }
@@ -167,17 +132,6 @@ class HttpRemoteStore(
     } catch (e: JSONException) {
         throw SyncException.Permanent("malformed server response: ${e.message}", e)
     }
-
-    private fun parseFile(json: JSONObject): RemoteFile = RemoteFile(
-        id = json.getString("id"),
-        filename = json.getString("filename"),
-        mimeType = json.getString("mime_type"),
-        size = json.getLong("size"),
-        sha256 = json.getString("sha256"),
-        mtimeSec = json.getLong("mtime_sec"),
-        dateTakenMs = if (json.isNull("date_taken_ms")) null else json.getLong("date_taken_ms"),
-        device = json.optString("device", ""),
-    )
 
     private fun encodeHeader(value: String): String =
         URLEncoder.encode(value, "UTF-8").replace("+", "%20")

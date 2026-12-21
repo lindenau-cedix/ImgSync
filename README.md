@@ -1,27 +1,58 @@
 # ImgSync
 
 Moves photos and videos from an Android user profile **without** Google
-services to a VPS, and back down into the profile **with** Google services, so
-Google Photos can back them up.
+services to a VPS, which uploads them straight into Google Photos.
 
-    googleless profile                VPS                      Google profile
-    ┌───────────────┐   upload    ┌──────────┐   download   ┌────────────────┐
-    │ ImgSync       │ ──────────► │ imgsyncd │ ───────────► │ ImgSync        │
-    │ (uploader)    │             │  relay   │              │ (downloader)   │
-    │ MediaStore    │             └──────────┘              │ MediaStore     │
-    └───────────────┘                                       └───────┬────────┘
-                                                                    │ folder backup
-                                                                    ▼
-                                                            Google Photos
+    googleless profile                VPS                      Google Photos
+    ┌───────────────┐   upload    ┌──────────┐   Library API   ┌────────────────┐
+    │ ImgSync       │ ──────────► │ imgsyncd │ ──────────────► │ Google Photos  │
+    │ MediaStore    │             │  queue   │                │ (your account) │
+    └───────────────┘             └──────────┘                └────────────────┘
 
-Android keeps every user profile isolated: the two profiles cannot see each
-other's files, so the VPS is the bridge. One APK is installed in both
-profiles; each one is set to *uploader* or *downloader*.
+Nothing has to run in the Google profile. The relay keeps each file only
+until Google Photos confirms it, then deletes its copy.
 
 ## Server (VPS)
 
 Python 3 standard library only — nothing to install, whether you run it in a
 container or directly.
+
+### Google Photos access
+
+The relay uploads with the Google Photos Library API as *you*: the API has no
+service accounts, so it needs an OAuth client and a refresh token for the
+account whose library should receive the photos.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/) create a
+   project and enable the **Photos Library API** (APIs & services → Library).
+2. Configure the OAuth consent screen (APIs & services → OAuth consent
+   screen): user type *External*, and add your Google account as a test user.
+   While the publishing status is *Testing*, refresh tokens expire after
+   **7 days**; set the status to *In production* for a token that lasts until
+   you revoke it (Google will show an "unverified app" warning, which is fine
+   for your own client).
+3. APIs & services → Credentials → **Create credentials → OAuth client ID →
+   Desktop app**. Copy the Client ID and the Client secret.
+4. Run the consent helper on a machine with a browser:
+
+   ```bash
+   python3 server/gphotos_auth.py --client-id <id> --client-secret <secret>
+   ```
+
+   It prints a consent URL, waits for the redirect to `127.0.0.1` and prints
+   the three `IMGSYNC_GOOGLE_*` values. From a headless VPS, forward the port
+   first: `ssh -L 8765:127.0.0.1:8765 vps`, then add `--port 8765`. The helper
+   is also in the image:
+
+   ```bash
+   docker run --rm -p 127.0.0.1:8765:8765 --entrypoint python3 imgsync-relay:latest \
+     /app/gphotos_auth.py --port 8765 --client-id <id> --client-secret <secret>
+   ```
+5. Put those values into `.env` (Docker Compose) or `/etc/imgsync.env`
+   (systemd).
+
+Only the `photoslibrary.appendonly` scope is requested: the relay can add
+media, and it cannot read, list or delete anything in your library.
 
 ### Docker Compose
 
@@ -47,8 +78,9 @@ docker compose ps                  # imgsync should show (healthy)
   its internal CA for `localhost`. The Caddyfile is baked into the image, so
   nothing is bind-mounted from the host. Or point your own nginx/Caddy at
   `127.0.0.1:8730`. None of this is needed when Cloudflare is the front door.
-- Blobs are deleted once the Google profile acks delivery. Add
-  `--keep-on-ack` to the container command if you want the VPS to keep a copy.
+- Blobs are deleted once Google Photos has the file. Add
+  `--keep-after-upload` to the container command if you want the VPS to keep a
+  copy.
 
 ### Cloudflare Access
 
@@ -64,7 +96,7 @@ relay behind it needs no token of its own.
 3. Zero Trust → **Access controls → Service credentials → Service Tokens →
    Create Service Token**. Copy the Client ID and the Client Secret; the secret
    is shown once.
-4. Put both into the app, in both profiles.
+4. Put both into the app.
 5. Point Cloudflare at the relay. A Cloudflare Tunnel published application to
    `http://127.0.0.1:8730` is the simplest, because the origin then has no
    public port at all. With a proxied DNS record instead, firewall the origin
@@ -79,10 +111,10 @@ a file over it comes back as `413` and the uploader skips that file.
 
 ```bash
 sudo install -d /opt/imgsync /var/lib/imgsync
-sudo cp server/imgsyncd.py /opt/imgsync/
+sudo cp server/imgsyncd.py server/gphotos.py /opt/imgsync/
 sudo useradd --system --home /var/lib/imgsync --shell /usr/sbin/nologin imgsync
 sudo chown -R imgsync:imgsync /var/lib/imgsync
-sudo sh -c 'umask 077; echo "IMGSYNC_REQUIRE_CLOUDFLARE=1" > /etc/imgsync.env'
+sudo sh -c 'umask 077; printf "IMGSYNC_GOOGLE_CLIENT_ID=...\nIMGSYNC_GOOGLE_CLIENT_SECRET=...\nIMGSYNC_GOOGLE_REFRESH_TOKEN=...\nIMGSYNC_REQUIRE_CLOUDFLARE=1\n" > /etc/imgsync.env'
 sudo cp server/imgsync.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now imgsync
 ```
@@ -111,12 +143,29 @@ that reaches it, which is the setup behind Cloudflare Access.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/files` | Upload. Body is the raw file; metadata in headers: `X-Filename` (percent-encoded), `X-Mime-Type`, `X-Mtime-Sec`, `X-Date-Taken-Ms` (optional), `X-Device`. Requires `Content-Length`. → `201 {"id","duplicate":false}`, or `200 {"id","duplicate":true}` when the same checksum is already pending |
-| `GET` | `/api/files?state=pending\|delivered\|all&limit=N` | Listing, oldest first |
-| `GET` | `/api/files/<id>/content` | Download bytes (`X-Sha256` header) |
-| `POST` | `/api/files/<id>/ack` | Mark delivered; optional body `{"delete": false}` keeps the blob |
-| `GET` | `/api/stats` | `{"pending", "pending_bytes", "delivered"}` |
+| `POST` | `/api/files` | Upload. Body is the raw file; metadata in headers: `X-Filename` (percent-encoded), `X-Mime-Type`, `X-Mtime-Sec`, `X-Date-Taken-Ms` (optional), `X-Device`. Requires `Content-Length`. → `201 {"id","duplicate":false}`, or `200 {"id","duplicate":true}` when the same checksum is already waiting or already in Google Photos |
+| `GET` | `/api/files?state=pending\|uploaded\|failed\|all&limit=N` | Listing, oldest first; entries carry `attempts`, `error` and `google_media_id` |
+| `GET` | `/api/stats` | `{"pending", "pending_bytes", "uploaded", "failed", "google_photos"}`; `google_photos` is `configured`, `missing` or `auth_failed` |
 | `GET` | `/api/health` | `{"ok": true}` |
+
+### What the relay does with a file
+
+1. The upload is stored and queued (`pending`).
+2. A single worker sends the bytes to Google, then creates the media item
+   with the upload token. Google Photos has the file → `uploaded`, the blob is
+   deleted.
+3. Rate limits, quota errors and 5xx are retried with exponential backoff
+   (30 s, 60 s, 120 s … up to an hour, 8 attempts).
+4. Anything Google refuses for good (an unsupported file type, for instance)
+   marks the file `failed` with Google's message. Its blob is **kept** so the
+   file is not lost; requeue it after fixing the cause with
+   `sqlite3 /var/lib/imgsync/index.db "UPDATE files SET state='pending', attempts=0, next_attempt_at=0 WHERE state='failed'"`.
+5. If Google refuses the refresh token, nothing is uploaded and
+   `/api/stats` reports `auth_failed`; run `gphotos_auth.py` again.
+
+An index written by the older download-era relay is migrated on first start:
+files it had marked delivered count as uploaded, and files still pending are
+pushed to Google Photos.
 
 ## Android app
 
@@ -128,24 +177,18 @@ ANDROID_HOME=$HOME/Android/Sdk ./gradlew :app:assembleDebug
 # → app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Install the same APK in **both** profiles (`adb install` while the profile is
-active, or copy the APK and install it from the profile itself).
+Install the APK in the **googleless profile** only (`adb install` while the
+profile is active, or copy the APK and install it from the profile itself) and
+set:
 
-In each profile open ImgSync and set:
+| Field | Value |
+| --- | --- |
+| Server URL | `https://photos.example.com` |
+| Cloudflare Client ID | service token Client ID |
+| Cloudflare Client Secret | service token Client Secret |
+| Device name | e.g. `phone-nosync` |
 
-| Field | Googleless profile | Google profile |
-| --- | --- | --- |
-| Mode | Uploader | Downloader |
-| Server URL | `https://photos.example.com` | same |
-| Cloudflare Client ID | service token Client ID | same |
-| Cloudflare Client Secret | service token Client Secret | same |
-| Device name | e.g. `phone-nosync` | e.g. `phone-google` |
-| Download folder | – | `DCIM/Camera` (default) |
-
-The mode is pre-selected on first launch from whether Play Services is
-installed, so check it matches the profile you are in.
-
-Uploader: scans MediaStore for images and videos it has not uploaded yet
+The app scans MediaStore for images and videos it has not uploaded yet
 (tracked per file size + modification time, so edits are re-sent), oldest
 first, and streams them to the server. Nothing is filtered by folder or by
 storage volume: the query runs against MediaStore's synthetic "external"
@@ -156,29 +199,42 @@ and Telegram under `Android/media/...`) all go up. Only `Android/data` and
 apps. Media that MediaStore has not indexed (folders with a `.nomedia` file,
 hidden folders) is invisible to any app and cannot be uploaded.
 
-Downloader: pulls everything pending, verifies the SHA-256 against the
-server's value, writes it into shared storage through MediaStore with the
-original name and capture date, then acks so the server can drop it.
-
 Press **Sync now**, or wait: a 15-minute periodic job runs whenever the
-profile is active and has network. Large backlogs chain extra passes.
+profile is active and has network. Large backlogs chain extra passes. The
+status line shows what was sent and what the server reports about its queue
+(`waiting` = not in Google Photos yet).
 
-### Google Photos
+## Google Photos
 
-Files land in `DCIM/Camera` by default, which Google Photos backs up without
-extra setup. If you pick another folder, enable it once in Google Photos:
-*Library → Photos on device → Manage folder settings → <folder> → Back up*.
-Images go under `Pictures/<name>` and videos under `Movies/<name>`, because
-MediaStore only accepts those roots.
+- Uploads are stored in **original quality** and count toward your Google
+  account storage.
+- The API accepts photos up to 200 MB and videos up to 20 GB, in the formats
+  listed in [Upload media](https://developers.google.com/photos/library/guides/upload-media#file-types-sizes).
+  Anything else ends up `failed`.
+- Quota is 10,000 Library API requests per project per day (two per file:
+  bytes, then media item). A big first sync can hit it; the relay backs off
+  and the queue drains the next day.
+- `IMGSYNC_GOOGLE_ALBUM_ID` adds every upload to an album as well as to the
+  library. With the append-only scope that has to be an album this OAuth
+  client created.
+- The relay cannot delete anything. To remove a photo, delete it in Google
+  Photos.
+- The same bytes are uploaded once: a file whose checksum the relay already
+  has pending or uploaded comes back as a duplicate and is not sent again.
 
 ## Limits worth knowing
 
 - **Android freezes background users.** A profile that is not the active one
-  does not run its apps, so nothing syncs while you are in the other profile.
-  Switch in, let the pass finish (or tap Sync now), switch back.
-- **The relay is not a backup.** With the default settings the server deletes
-  each file after the Google profile confirms it. The originals stay in the
+  does not run its apps, so nothing syncs while you are in another profile.
+  Switch in and let the pass finish (or tap Sync now).
+- **The relay is not a backup.** With the default settings it deletes each
+  file as soon as Google Photos confirms it. The originals stay in the
   googleless profile until you delete them there.
+- **The refresh token is the weak point.** It lives in the relay's
+  environment, and whoever can read it can add photos to your library (and
+  nothing else). Revoke it in your
+  [Google account permissions](https://myaccount.google.com/permissions) if the
+  VPS is compromised.
 - **Full media access is required.** Android 14's "selected photos" grant is
   not enough for the uploader; choose "Allow all".
 - **The Cloudflare Client Secret is stored in SharedPreferences**, unencrypted.
@@ -186,29 +242,29 @@ MediaStore only accepts those roots.
   application, and revoke it in Zero Trust if a phone goes missing.
 - **`http://` is accepted** for testing on a trusted network only; the app
   warns when you use it.
-- If the app is killed between writing a file and recording it, the next run
-  stores that file a second time (MediaStore renames it `(1)`). Nothing is
-  lost, but you may see a duplicate in Google Photos.
+- Without Google Photos credentials the relay still accepts uploads and keeps
+  them pending; the app says so in its status line.
 
 ## Tests
 
 ```bash
-# relay server
+# relay server, Google Photos client and consent helper (Google is faked)
 python3 -m unittest discover -s server/tests -t server
 
 # Android core + HTTP client
 cd android && ./gradlew :app:testDebugUnitTest
 
 # end-to-end: real client code against a real imgsyncd. The relay runs without
-# a token, as behind Cloudflare Access; the credentials are sent, not checked.
+# Google Photos credentials, as the unit tests do; the Cloudflare credentials
+# are sent, not checked.
 python3 server/imgsyncd.py --port 8730 --data-dir /tmp/imgsync-e2e &
-cd android && ./gradlew :app:testDebugUnitTest \
+cd android && ./gradlew :app:testDebugUnitTest --rerun-tasks \
   -PimgsyncE2eUrl=http://127.0.0.1:8730 \
   -PimgsyncE2eClientId=abc123.access -PimgsyncE2eClientSecret=secret
 
 # ...or against the container
 IMGSYNC_TOKEN= IMGSYNC_REQUIRE_CLOUDFLARE=0 docker compose up -d --build
-cd android && ./gradlew :app:testDebugUnitTest \
+cd android && ./gradlew :app:testDebugUnitTest --rerun-tasks \
   -PimgsyncE2eUrl=http://127.0.0.1:8730 \
   -PimgsyncE2eClientId=abc123.access -PimgsyncE2eClientSecret=secret
 

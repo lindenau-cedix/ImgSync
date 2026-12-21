@@ -21,23 +21,20 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import app.imgsync.client.android.MediaStoreSink
 import app.imgsync.client.android.MediaStoreSource
 import app.imgsync.client.android.SqliteStateStore
-import app.imgsync.client.core.Downloader
 import app.imgsync.client.core.RemoteStore
 import app.imgsync.client.core.SyncState
 import app.imgsync.client.core.Uploader
 import app.imgsync.client.net.HttpRemoteStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-/** One sync pass in whichever direction the current profile is configured for. */
+/** One sync pass: everything this profile has not sent yet goes to the server. */
 class SyncWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -65,18 +62,14 @@ class SyncWorker(
         val state = SqliteStateStore(applicationContext)
 
         val outcome = try {
-            val label = if (prefs.mode == SyncMode.UPLOADER) "Uploading media…" else "Downloading media…"
             // Best effort: Android 12+ refuses foreground services started from the
             // background, and the pass still works (in 10-minute slices) without one.
             try {
-                setForeground(foregroundInfo(label))
+                setForeground(foregroundInfo("Uploading media…"))
             } catch (e: Exception) {
                 Log.i(TAG, "no foreground notification: ${e.message}")
             }
-            when (prefs.mode) {
-                SyncMode.UPLOADER -> upload(remote, state)
-                SyncMode.DOWNLOADER -> download(prefs, remote, state)
-            }
+            upload(remote, state)
         } catch (e: SecurityException) {
             Outcome("Photo/video permission is missing.", retry = false, fatal = true, remaining = 0)
         } catch (e: Exception) {
@@ -111,6 +104,7 @@ class SyncWorker(
             if (report.failed > 0) append(", ${report.failed} failed")
             if (report.remaining > 0) append(", ${report.remaining} left")
             report.error?.let { append(" — stopped: $it") }
+            appendServerStatus(remote, this)
         }
         return Outcome(
             message = message,
@@ -120,24 +114,23 @@ class SyncWorker(
         )
     }
 
-    private fun download(prefs: Prefs, remote: RemoteStore, state: SyncState): Outcome {
-        val scratch = File(applicationContext.cacheDir, "imgsync-scratch").apply { mkdirs() }
-        val sink = MediaStoreSink(applicationContext, prefs.targetFolder)
-        val report = Downloader(remote, sink, state, scratch.toPath()).runOnce()
-        val message = buildString {
-            append("Downloaded ${report.downloaded}")
-            if (report.reacked > 0) append(", ${report.reacked} re-acked")
-            if (report.duplicates > 0) append(", ${report.duplicates} duplicates")
-            if (report.failed > 0) append(", ${report.failed} failed")
-            if (report.remaining > 0) append(", ${report.remaining} left")
-            report.error?.let { append(" — stopped: $it") }
+    /**
+     * The server uploads to Google Photos on its own, so the phone can only
+     * report what the server says about its queue.
+     */
+    private fun appendServerStatus(remote: RemoteStore, message: StringBuilder) {
+        val status = try {
+            remote.status()
+        } catch (e: Exception) {
+            Log.i(TAG, "no server status: ${e.message}")
+            return
         }
-        return Outcome(
-            message = message,
-            retry = report.aborted && !report.authFailed,
-            fatal = report.authFailed,
-            remaining = if (report.aborted) 0 else report.remaining,
-        )
+        message.append("; server: ${status.pending} waiting, ${status.uploaded} in Google Photos")
+        if (status.failed > 0) message.append(", ${status.failed} failed")
+        when (status.googlePhotos) {
+            "missing" -> message.append(" (the server has no Google Photos credentials)")
+            "auth_failed" -> message.append(" (Google refused the server's refresh token)")
+        }
     }
 
     private fun hasMediaPermission(): Boolean {

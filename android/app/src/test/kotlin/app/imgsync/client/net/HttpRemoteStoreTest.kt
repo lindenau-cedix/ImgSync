@@ -1,13 +1,12 @@
 package app.imgsync.client.net
 
 import app.imgsync.client.core.MediaItem
-import app.imgsync.client.core.RemoteFile
+import app.imgsync.client.core.ServerStatus
 import app.imgsync.client.core.SyncException
 import app.imgsync.client.core.UploadResult
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
-import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -62,10 +61,6 @@ class HttpRemoteStoreTest {
 
     private fun enqueue(status: Int, body: String) {
         server.enqueue(MockResponse().setResponseCode(status).setBody(body))
-    }
-
-    private fun enqueueBytes(status: Int, bytes: ByteArray) {
-        server.enqueue(MockResponse().setResponseCode(status).setBody(Buffer().write(bytes)))
     }
 
     @Test
@@ -145,7 +140,7 @@ class HttpRemoteStoreTest {
                 .setHeader("Location", "https://team.cloudflareaccess.com/cdn-cgi/access/login/app"),
         )
 
-        val error = assertThrows(SyncException.Auth::class.java) { store().pending(10) }
+        val error = assertThrows(SyncException.Auth::class.java) { store().status() }
 
         assertTrue(error.message, error.message!!.contains("302"))
         assertEquals(1, server.requestCount)
@@ -188,68 +183,44 @@ class HttpRemoteStoreTest {
     }
 
     @Test
-    fun pending_parses_the_listing() {
+    fun status_parses_the_server_stats() {
         enqueue(
             200,
-            """{"files":[
-                {"id":"f1","filename":"a.jpg","mime_type":"image/jpeg","size":12,"sha256":"aaa",
-                 "mtime_sec":100,"date_taken_ms":null,"device":"d"},
-                {"id":"f2","filename":"b.mp4","mime_type":"video/mp4","size":99,"sha256":"bbb",
-                 "mtime_sec":200,"date_taken_ms":1700000000000,"device":"d"}
-            ],"count":2}""",
+            """{"pending":2,"pending_bytes":1234,"uploaded":40,"failed":1,"google_photos":"configured"}""",
         )
 
-        val files = store().pending(50)
+        val status = store().status()
 
-        assertEquals(
-            listOf(
-                RemoteFile("f1", "a.jpg", "image/jpeg", 12, "aaa", 100, null, "d"),
-                RemoteFile("f2", "b.mp4", "video/mp4", 99, "bbb", 200, 1_700_000_000_000L, "d"),
-            ),
-            files,
+        assertEquals(ServerStatus(2, 1234, 40, 1, "configured"), status)
+        val request = only()
+        assertEquals("GET", request.method)
+        assertEquals("/api/stats", request.path)
+        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
+        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
+    }
+
+    @Test
+    fun status_reports_a_server_without_google_photos_credentials() {
+        enqueue(
+            200,
+            """{"pending":1,"pending_bytes":5,"uploaded":0,"failed":0,"google_photos":"missing"}""",
         )
-        val request = only()
-        assertEquals("/api/files?state=pending&limit=50", request.path)
-        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
-        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
+
+        assertEquals("missing", store().status().googlePhotos)
     }
 
     @Test
-    fun download_returns_the_body() {
-        enqueueBytes(200, byteArrayOf(7, 8, 9))
+    fun status_maps_401_to_an_auth_error() {
+        enqueue(401, """{"error":"unauthorized"}""")
 
-        val bytes = store().download(RemoteFile("f1", "a.jpg", "image/jpeg", 3, "aaa", 1, null, "d"))
-            .use { it.readBytes() }
-
-        assertArrayEquals(byteArrayOf(7, 8, 9), bytes)
-        val request = only()
-        assertEquals("/api/files/f1/content", request.path)
-        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
-        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
+        assertThrows(SyncException.Auth::class.java) { store().status() }
     }
 
     @Test
-    fun download_maps_404_to_a_permanent_error() {
-        enqueue(404, """{"error":"not found"}""")
+    fun status_maps_500_to_a_transient_error() {
+        enqueue(500, """{"error":"boom"}""")
 
-        assertThrows(SyncException.Permanent::class.java) {
-            store().download(RemoteFile("f1", "a.jpg", "image/jpeg", 3, "aaa", 1, null, "d"))
-        }
-    }
-
-    @Test
-    fun ack_posts_to_the_ack_endpoint() {
-        enqueue(200, """{"id":"f1","state":"delivered","deleted":true}""")
-
-        store().ack("f1")
-
-        val request = only()
-        assertEquals("POST", request.method)
-        assertEquals("/api/files/f1/ack", request.path)
-        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
-        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
-        assertNull(request.getHeader("Authorization"))
-        assertEquals(0, request.body.size)
+        assertThrows(SyncException.Transient::class.java) { store().status() }
     }
 
     @Test

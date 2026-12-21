@@ -7,7 +7,6 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Button
 import android.widget.EditText
-import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -16,12 +15,10 @@ import androidx.core.content.ContextCompat
 class MainActivity : Activity() {
 
     private lateinit var prefs: Prefs
-    private lateinit var modeGroup: RadioGroup
     private lateinit var baseUrlInput: EditText
     private lateinit var clientIdInput: EditText
     private lateinit var clientSecretInput: EditText
     private lateinit var deviceInput: EditText
-    private lateinit var folderInput: EditText
     private lateinit var statusView: TextView
     private lateinit var warningView: TextView
 
@@ -30,26 +27,17 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         prefs = Prefs(this)
 
-        modeGroup = findViewById(R.id.mode_group)
         baseUrlInput = findViewById(R.id.base_url)
         clientIdInput = findViewById(R.id.cf_client_id)
         clientSecretInput = findViewById(R.id.cf_client_secret)
         deviceInput = findViewById(R.id.device)
-        folderInput = findViewById(R.id.folder)
         statusView = findViewById(R.id.status)
         warningView = findViewById(R.id.warning)
 
-        if (prefs.modeChosen) {
-            modeGroup.check(if (prefs.mode == SyncMode.UPLOADER) R.id.mode_uploader else R.id.mode_downloader)
-        } else {
-            // No Play Services usually means the googleless profile: upload from here.
-            modeGroup.check(if (hasPlayServices()) R.id.mode_downloader else R.id.mode_uploader)
-        }
         baseUrlInput.setText(prefs.baseUrl)
         clientIdInput.setText(prefs.cfClientId)
         clientSecretInput.setText(prefs.cfClientSecret)
         deviceInput.setText(prefs.deviceName)
-        folderInput.setText(prefs.targetFolder)
 
         findViewById<Button>(R.id.save_button).setOnClickListener {
             save()
@@ -74,16 +62,10 @@ class MainActivity : Activity() {
     }
 
     private fun save() {
-        prefs.mode = if (modeGroup.checkedRadioButtonId == R.id.mode_downloader) {
-            SyncMode.DOWNLOADER
-        } else {
-            SyncMode.UPLOADER
-        }
         prefs.baseUrl = baseUrlInput.text.toString()
         prefs.cfClientId = clientIdInput.text.toString()
         prefs.cfClientSecret = clientSecretInput.text.toString()
         prefs.deviceName = deviceInput.text.toString()
-        prefs.targetFolder = folderInput.text.toString()
         refreshStatus()
     }
 
@@ -96,13 +78,6 @@ class MainActivity : Activity() {
                 getString(R.string.warning_incomplete)
             else -> ""
         }
-    }
-
-    private fun hasPlayServices(): Boolean = try {
-        packageManager.getPackageInfo("com.google.android.gms", 0)
-        true
-    } catch (e: PackageManager.NameNotFoundException) {
-        false
     }
 
     private fun mediaPermissions(): Array<String> =

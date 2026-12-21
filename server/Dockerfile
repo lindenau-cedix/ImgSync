@@ -12,7 +12,7 @@ RUN addgroup -S imgsync && adduser -S -G imgsync -D -H -h /data -s /sbin/nologin
     && mkdir -p /data && chown imgsync:imgsync /data
 
 WORKDIR /app
-COPY --chown=imgsync:imgsync imgsyncd.py /app/imgsyncd.py
+COPY --chown=imgsync:imgsync imgsyncd.py gphotos.py gphotos_auth.py /app/
 
 USER imgsync
 VOLUME ["/data"]

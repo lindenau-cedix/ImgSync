@@ -12,27 +12,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="@string/mode_label"
-            android:textStyle="bold" />
-
-        <RadioGroup
-            android:id="@+id/mode_group"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical">
-
-            <RadioButton
-                android:id="@+id/mode_uploader"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/mode_uploader" />
-
-            <RadioButton
-                android:id="@+id/mode_downloader"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/mode_downloader" />
-        </RadioGroup>
+            android:text="@string/intro" />
 
         <TextView
             android:layout_width="match_parent"
@@ -82,19 +62,6 @@
 
         <EditText
             android:id="@+id/device"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:importantForAutofill="no"
-            android:inputType="text" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:paddingTop="12dp"
-            android:text="@string/folder_label" />
-
-        <EditText
-            android:id="@+id/folder"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:importantForAutofill="no"
