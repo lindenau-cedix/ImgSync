@@ -5,14 +5,18 @@ Run from the repo root:
 """
 
 import base64
+import contextlib
 import hashlib
+import io
 import os
+import re
 import sys
 import threading
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -132,6 +136,89 @@ class LoopbackListenerTest(unittest.TestCase):
     def test_waiting_times_out(self):
         with self.assertRaises(TimeoutError):
             self.listener.wait_for_code("state-123", timeout=0.2)
+
+
+class ParseRedirectTest(unittest.TestCase):
+    """The URL a browser ends up on when nothing listens on the loopback port."""
+
+    def test_the_code_is_taken_from_the_redirect_url(self):
+        code = gphotos_auth.parse_redirect(
+            "http://127.0.0.1:8765/?code=4%2Fabc&state=state-123", "state-123"
+        )
+
+        self.assertEqual("4/abc", code)
+
+    def test_a_bare_query_string_is_accepted(self):
+        self.assertEqual("4/abc", gphotos_auth.parse_redirect("code=4/abc&state=s", "s"))
+
+    def test_a_redirect_with_another_state_is_refused(self):
+        with self.assertRaises(gphotos_auth.ConsentError) as caught:
+            gphotos_auth.parse_redirect("http://127.0.0.1:8765/?code=4/abc&state=other", "state-123")
+
+        self.assertIn("state", str(caught.exception))
+
+    def test_a_refused_consent_is_reported(self):
+        with self.assertRaises(gphotos_auth.ConsentError) as caught:
+            gphotos_auth.parse_redirect("http://127.0.0.1:8765/?error=access_denied", "state-123")
+
+        self.assertIn("access_denied", str(caught.exception))
+
+    def test_a_redirect_without_a_code_is_refused(self):
+        with self.assertRaises(gphotos_auth.ConsentError):
+            gphotos_auth.parse_redirect("http://127.0.0.1:8765/", "state-123")
+
+    def test_a_url_that_is_not_a_loopback_redirect_is_refused(self):
+        with self.assertRaises(gphotos_auth.ConsentError) as caught:
+            gphotos_auth.parse_redirect("https://example.com/?code=4/abc&state=state-123", "state-123")
+
+        self.assertIn("127.0.0.1", str(caught.exception))
+
+
+class PasteFlowTest(unittest.TestCase):
+    """--paste: the helper is on another machine than the browser."""
+
+    def run_paste(self, *argv, paste=None):
+        out = io.StringIO()
+        calls: dict = {}
+
+        def fake_input(prompt=""):
+            url = re.search(r"https://accounts\.google\.com/o/oauth2/v2/auth\?\S+", out.getvalue())
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(url.group(0)).query)["state"][0]
+            return paste(state) if paste else f"http://127.0.0.1:8765/?code=4/abc&state={state}"
+
+        def fake_exchange(client_id, client_secret, code, verifier, redirect_uri, **kwargs):
+            calls["exchange"] = (client_id, client_secret, code, redirect_uri)
+            return {"refresh_token": "1//refresh"}
+
+        with contextlib.redirect_stdout(out), \
+                mock.patch("builtins.input", fake_input), \
+                mock.patch.object(gphotos_auth, "exchange_code", fake_exchange), \
+                mock.patch.object(gphotos_auth, "LoopbackListener",
+                                  side_effect=AssertionError("must not listen in paste mode")):
+            code = gphotos_auth.main(
+                ["--paste", "--client-id", "cid", "--client-secret", "csecret", *argv]
+            )
+        return code, calls, out.getvalue()
+
+    def test_the_pasted_url_completes_the_consent(self):
+        code, calls, out = self.run_paste()
+
+        self.assertEqual(0, code)
+        self.assertEqual(("cid", "csecret", "4/abc", "http://127.0.0.1:8765"), calls["exchange"])
+        self.assertIn("IMGSYNC_GOOGLE_REFRESH_TOKEN=1//refresh", out)
+        self.assertIn("redirect_uri=http%3A%2F%2F127.0.0.1%3A8765", out)
+
+    def test_the_port_can_be_chosen(self):
+        _, calls, out = self.run_paste("--port", "9000", paste=lambda state:
+                                       f"http://127.0.0.1:9000/?code=4/abc&state={state}")
+
+        self.assertEqual("http://127.0.0.1:9000", calls["exchange"][3])
+
+    def test_a_url_with_another_state_is_refused(self):
+        code, calls, _ = self.run_paste(paste=lambda state: "http://127.0.0.1:8765/?code=4/abc&state=other")
+
+        self.assertEqual(1, code)
+        self.assertNotIn("exchange", calls)
 
 
 class ExchangeTest(unittest.TestCase):

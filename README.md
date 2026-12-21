@@ -41,8 +41,10 @@ account whose library should receive the photos.
 
    It prints a consent URL, waits for the redirect to `127.0.0.1` and prints
    the three `IMGSYNC_GOOGLE_*` values. From a headless VPS, forward the port
-   first: `ssh -L 8765:127.0.0.1:8765 vps`, then add `--port 8765`. The helper
-   is also in the image:
+   first: `ssh -L 8765:127.0.0.1:8765 vps`, then add `--port 8765`. If you
+   cannot forward a port, add `--paste`: nothing listens, the browser ends on
+   `127.0.0.1` with a connection error, and you copy that URL from the address
+   bar into the helper's prompt. The helper is also in the image:
 
    ```bash
    docker run --rm -p 127.0.0.1:8765:8765 --entrypoint python3 imgsync-relay:latest \

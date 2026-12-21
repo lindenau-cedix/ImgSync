@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import gphotos
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+DEFAULT_PASTE_PORT = 8765
 
 
 class ConsentError(Exception):
@@ -198,6 +199,73 @@ def exchange_code(
     return payload
 
 
+def parse_redirect(pasted: str, state: str) -> str:
+    """Reads the authorization code out of the URL the browser ended up on.
+
+    Used by --paste, where nothing listens on the loopback port: the browser
+    shows a connection error there, and the address bar still holds the
+    redirect with the code.
+    """
+    text = pasted.strip()
+    if "://" in text:
+        parts = urllib.parse.urlsplit(text)
+        if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "::1"):
+            raise ConsentError(
+                "that is not a redirect to 127.0.0.1; copy the whole URL from "
+                "the browser's address bar"
+            )
+        query = urllib.parse.parse_qs(parts.query)
+    else:
+        query = urllib.parse.parse_qs(text)
+    error = query.get("error", [None])[0]
+    if error:
+        raise ConsentError(f"Google did not grant access: {error}")
+    code = query.get("code", [None])[0]
+    if not code:
+        raise ConsentError(
+            "that URL carries no authorization code; copy the whole URL from "
+            "the browser's address bar"
+        )
+    if query.get("state", [None])[0] != state:
+        raise ConsentError(
+            "that URL belongs to a different consent request (state mismatch); "
+            "open the URL this run printed and try again"
+        )
+    return code
+
+
+def _print_tokens(client_id: str, client_secret: str, tokens: dict) -> None:
+    print("\nAdd these to the relay's environment:\n")
+    print(f"IMGSYNC_GOOGLE_CLIENT_ID={client_id}")
+    print(f"IMGSYNC_GOOGLE_CLIENT_SECRET={client_secret}")
+    print(f"IMGSYNC_GOOGLE_REFRESH_TOKEN={tokens['refresh_token']}")
+
+
+def _paste_flow(args) -> int:
+    """For when the browser is on another machine: nothing listens here."""
+    port = args.port or DEFAULT_PASTE_PORT
+    redirect_uri = f"http://127.0.0.1:{port}"
+    verifier = new_code_verifier()
+    state = secrets.token_urlsafe(16)
+    url = build_auth_url(args.client_id, redirect_uri, verifier, state)
+    print("Open this URL in a browser, pick the Google account whose Photos\n"
+          "library should receive the uploads and grant access:\n")
+    print(url + "\n")
+    print(f"The browser will then end up on {redirect_uri} with a connection\n"
+          "error. That is expected: nothing is listening there. Copy the whole\n"
+          "URL from the address bar and paste it here.\n")
+    try:
+        code = parse_redirect(input("Redirected URL: "), state)
+        tokens = exchange_code(
+            args.client_id, args.client_secret, code, verifier, redirect_uri
+        )
+    except (ConsentError, EOFError, KeyboardInterrupt) as error:
+        print(f"error: {error or 'aborted'}", file=sys.stderr)
+        return 1
+    _print_tokens(args.client_id, args.client_secret, tokens)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Obtain a Google Photos refresh token for imgsyncd"
@@ -211,10 +279,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="seconds to wait for the redirect")
     parser.add_argument("--no-browser", action="store_true",
                         help="only print the consent URL")
+    parser.add_argument("--paste", action="store_true",
+                        help="do not listen for the redirect: the browser will show "
+                             "a connection error on 127.0.0.1, paste that URL here")
     args = parser.parse_args(argv)
     if not args.client_id or not args.client_secret:
         parser.error("--client-id and --client-secret are required "
                      "(or IMGSYNC_GOOGLE_CLIENT_ID / IMGSYNC_GOOGLE_CLIENT_SECRET)")
+    if args.paste:
+        return _paste_flow(args)
 
     verifier = new_code_verifier()
     state = secrets.token_urlsafe(16)
@@ -240,10 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         listener.close()
 
-    print("\nAdd these to the relay's environment:\n")
-    print(f"IMGSYNC_GOOGLE_CLIENT_ID={args.client_id}")
-    print(f"IMGSYNC_GOOGLE_CLIENT_SECRET={args.client_secret}")
-    print(f"IMGSYNC_GOOGLE_REFRESH_TOKEN={tokens['refresh_token']}")
+    _print_tokens(args.client_id, args.client_secret, tokens)
     return 0
 
 
