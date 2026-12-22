@@ -52,6 +52,7 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.refresh_button).setOnClickListener { refreshStatus() }
 
         SyncScheduler.schedulePeriodic(this)
+        DailyStatusScheduler.schedule(this)
         requestNotificationPermission()
         refreshStatus()
     }

@@ -206,6 +206,12 @@ profile is active and has network. Large backlogs chain extra passes. The
 status line shows what was sent and what the server reports about its queue
 (`waiting` = not in Google Photos yet).
 
+A **daily status notification** fires at 09:00 local time: how many files
+Google Photos has confirmed, how many are still waiting on the relay, and —
+when the photo/video permission is granted — how many this device has not sent
+yet. It needs the notification permission, and like syncing it only runs while
+the profile is active.
+
 ## Google Photos
 
 - Uploads are stored in **original quality** and count toward your Google
