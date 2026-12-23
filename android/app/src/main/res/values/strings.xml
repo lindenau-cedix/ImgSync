@@ -13,4 +13,33 @@
     <string name="status_label">Last run: %1$s</string>
     <string name="warning_cleartext">Warning: http:// sends your Cloudflare credentials and photos unencrypted. Use https:// unless this is a trusted network.</string>
     <string name="warning_incomplete">Enter the server URL, Cloudflare Client ID and Client Secret to enable syncing.</string>
+
+    <string name="delete_uploaded">Delete uploaded media</string>
+    <string name="delete_title">Delete uploaded media?</string>
+    <string name="delete_confirm">Delete</string>
+    <string name="clean_checking">Asking the server what Google Photos has…</string>
+    <string name="clean_deleting">Deleting…</string>
+    <string name="clean_nothing">Nothing to delete: no file on this device is confirmed in Google Photos.</string>
+    <string name="clean_permission">Allow photos and videos first.</string>
+    <string name="clean_failed">%1$d failed</string>
+    <string name="clean_not_confirmed">%1$d left alone (no longer confirmed by the server, or changed since)</string>
+    <string name="clean_kept">%1$d kept (Android needs your confirmation)</string>
+    <string name="clean_needs_consent">%1$d still need your confirmation</string>
+
+    <plurals name="delete_message">
+        <item quantity="one">Delete %1$d file (%2$s) from this device?\n\nGoogle Photos has confirmed it. This cannot be undone.</item>
+        <item quantity="other">Delete %1$d files (%2$s) from this device?\n\nGoogle Photos has confirmed them. This cannot be undone.</item>
+    </plurals>
+    <plurals name="delete_waiting">
+        <item quantity="one">\n\n%1$d more is still waiting for Google Photos and stays on this device.</item>
+        <item quantity="other">\n\n%1$d more are still waiting for Google Photos and stay on this device.</item>
+    </plurals>
+    <plurals name="delete_not_sent">
+        <item quantity="one">\n\n%1$d has not been sent yet and stays on this device.</item>
+        <item quantity="other">\n\n%1$d have not been sent yet and stay on this device.</item>
+    </plurals>
+    <plurals name="clean_done">
+        <item quantity="one">Deleted %1$d file from this device</item>
+        <item quantity="other">Deleted %1$d files from this device</item>
+    </plurals>
 </resources>

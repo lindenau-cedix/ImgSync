@@ -1,6 +1,5 @@
 package app.imgsync.client.android
 
-import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
@@ -80,16 +79,7 @@ class MediaStoreSource(private val context: Context) : MediaSource {
         return items
     }
 
-    override fun open(item: MediaItem): InputStream {
-        val type = item.sourceId.substringBefore(':')
-        val id = item.sourceId.substringAfter(':').toLong()
-        val collection = if (type == "video") {
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        } else {
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        }
-        val uri = ContentUris.withAppendedId(collection, id)
-        return context.contentResolver.openInputStream(uri)
+    override fun open(item: MediaItem): InputStream =
+        context.contentResolver.openInputStream(mediaUri(item))
             ?: throw FileNotFoundException(item.displayName)
-    }
 }

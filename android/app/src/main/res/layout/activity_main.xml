@@ -108,5 +108,19 @@
             android:layout_height="wrap_content"
             android:paddingTop="16dp"
             android:textIsSelectable="true" />
+
+        <Button
+            android:id="@+id/clean_button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="@string/delete_uploaded" />
+
+        <TextView
+            android:id="@+id/clean_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="8dp"
+            android:textIsSelectable="true" />
     </LinearLayout>
 </ScrollView>

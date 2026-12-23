@@ -7,6 +7,7 @@ import app.imgsync.client.core.UploadResult
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -61,6 +62,11 @@ class HttpRemoteStoreTest {
 
     private fun enqueue(status: Int, body: String) {
         server.enqueue(MockResponse().setResponseCode(status).setBody(body))
+    }
+
+    private fun idsIn(body: String): List<String> {
+        val array = JSONObject(body).getJSONArray("ids")
+        return (0 until array.length()).map { array.getString(it) }
     }
 
     @Test
@@ -221,6 +227,74 @@ class HttpRemoteStoreTest {
         enqueue(500, """{"error":"boom"}""")
 
         assertThrows(SyncException.Transient::class.java) { store().status() }
+    }
+
+    @Test
+    fun confirmed_posts_the_ids_and_returns_what_the_server_confirms() {
+        enqueue(200, """{"confirmed":["b","a"],"count":2}""")
+
+        val result = store().confirmed(listOf("a", "b", "c"))
+
+        assertEquals(setOf("a", "b"), result)
+        val request = only()
+        assertEquals("POST", request.method)
+        assertEquals("/api/confirmed", request.path)
+        assertEquals("application/json", request.getHeader("Content-Type"))
+        assertEquals("abc123.access", request.getHeader("CF-Access-Client-Id"))
+        assertEquals("s3cret", request.getHeader("CF-Access-Client-Secret"))
+        assertEquals(listOf("a", "b", "c"), idsIn(request.body.readUtf8()))
+    }
+
+    @Test
+    fun confirmed_without_ids_asks_nothing() {
+        assertEquals(emptySet<String>(), store().confirmed(emptyList()))
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun confirmed_splits_long_lists_into_batches() {
+        val ids = (1..1200).map { "id-$it" }
+        enqueue(200, """{"confirmed":["id-1"],"count":1}""")
+        enqueue(200, """{"confirmed":["id-600"],"count":1}""")
+        enqueue(200, """{"confirmed":[],"count":0}""")
+
+        val result = store().confirmed(ids)
+
+        assertEquals(setOf("id-1", "id-600"), result)
+        assertEquals(3, server.requestCount)
+        assertEquals(ids.subList(0, 500), idsIn(server.takeRequest().body.readUtf8()))
+        assertEquals(ids.subList(500, 1000), idsIn(server.takeRequest().body.readUtf8()))
+        assertEquals(ids.subList(1000, 1200), idsIn(server.takeRequest().body.readUtf8()))
+    }
+
+    @Test
+    fun a_relay_without_the_route_is_reported_as_too_old() {
+        enqueue(404, """{"error":"not found"}""")
+
+        val error = assertThrows(SyncException.Permanent::class.java) { store().confirmed(listOf("a")) }
+
+        assertTrue(error.message, error.message!!.contains("imgsyncd"))
+    }
+
+    @Test
+    fun confirmed_maps_401_to_an_auth_error() {
+        enqueue(401, """{"error":"unauthorized"}""")
+
+        assertThrows(SyncException.Auth::class.java) { store().confirmed(listOf("a")) }
+    }
+
+    @Test
+    fun confirmed_maps_500_to_a_transient_error() {
+        enqueue(500, """{"error":"boom"}""")
+
+        assertThrows(SyncException.Transient::class.java) { store().confirmed(listOf("a")) }
+    }
+
+    @Test
+    fun a_malformed_confirmed_body_maps_to_a_permanent_error() {
+        enqueue(200, """{"confirmed":"everything"}""")
+
+        assertThrows(SyncException.Permanent::class.java) { store().confirmed(listOf("a")) }
     }
 
     @Test

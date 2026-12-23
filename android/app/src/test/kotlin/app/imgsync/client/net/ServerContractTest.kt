@@ -1,11 +1,14 @@
 package app.imgsync.client.net
 
+import app.imgsync.client.core.Cleaner
+import app.imgsync.client.core.FakeMediaDeleter
 import app.imgsync.client.core.FakeMediaSource
 import app.imgsync.client.core.FakeState
 import app.imgsync.client.core.MediaItem
 import app.imgsync.client.core.Uploader
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -76,6 +79,41 @@ class ServerContractTest {
         assertNull(second.error)
         assertEquals(0, second.uploaded)
         assertEquals(0, second.remaining)
+    }
+
+    @Test
+    fun only_what_the_relay_confirms_is_planned_for_deletion() {
+        assumeTrue(
+            "IMGSYNC_E2E_URL / IMGSYNC_E2E_CLIENT_ID / IMGSYNC_E2E_CLIENT_SECRET not set",
+            baseUrl != null && clientId != null && clientSecret != null,
+        )
+
+        val runId = UUID.randomUUID().toString().substring(0, 8)
+        val name = "IMG_$runId.jpg"
+        val photo = ByteArray(4096) { (it * 3).toByte() } + runId.toByteArray()
+        val item = MediaItem("image:1:${photo.size}:100", "image:1", name, "image/jpeg", photo.size.toLong(), 100, null)
+        val source = FakeMediaSource(listOf(item), mapOf("image:1" to photo))
+        val state = FakeState()
+        val remote = HttpRemoteStore(baseUrl!!, clientId!!, clientSecret!!, "nosync-phone")
+
+        assertNull(Uploader(source, remote, state).runOnce().error)
+        val relayId = state.remoteId(item.key)!!
+
+        // Without Google Photos credentials the relay holds the file back; with
+        // them it may already be through. Either way the cleaner plans exactly
+        // what the relay confirms and nothing else.
+        val confirmed = remote.confirmed(listOf(relayId, "not-a-relay-id"))
+        assertFalse("not-a-relay-id" in confirmed)
+
+        val plan = Cleaner(source, remote, state, FakeMediaDeleter()).plan()
+
+        if (relayId in confirmed) {
+            assertEquals(listOf(item), plan.items)
+            assertEquals(0, plan.awaitingGoogle)
+        } else {
+            assertEquals(emptyList<MediaItem>(), plan.items)
+            assertEquals(1, plan.awaitingGoogle)
+        }
     }
 
     /** Reads the relay's pending listing directly; the app itself never lists. */

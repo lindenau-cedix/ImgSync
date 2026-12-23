@@ -32,6 +32,13 @@ MAX_LIST_LIMIT = 5000
 DEFAULT_LIST_LIMIT = 500
 MAX_FILENAME_BYTES = 200
 
+# POST /api/confirmed: how many relay ids one request may ask about, and how
+# many of them go into a single SQL IN (...) — older SQLite builds cap the
+# number of bound parameters at 999.
+MAX_CONFIRM_IDS = 1000
+MAX_CONFIRM_BODY_BYTES = 256 * 1024
+_SQL_IN_CHUNK = 500
+
 # How often the worker looks for files whose backoff has elapsed, and how it
 # spaces retries. Google asks for at least 30 s before retrying a 429.
 DEFAULT_POLL_INTERVAL_SEC = 5.0
@@ -425,6 +432,9 @@ class _Handler(BaseHTTPRequestHandler):
         if self._path() == "/api/files":
             self._upload()
             return
+        if self._path() == "/api/confirmed":
+            self._confirmed()
+            return
         self._send_error(404, "not found")
 
     # -- handlers --------------------------------------------------------
@@ -499,6 +509,54 @@ class _Handler(BaseHTTPRequestHandler):
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
             raise
+
+    def _confirmed(self) -> None:
+        """Answers which of the given file ids Google Photos has confirmed.
+
+        A file counts as confirmed only when the worker created a media item for
+        it: pending, failed and unknown ids are left out. The app deletes
+        nothing from the phone that is not in this list, so the filter is
+        deliberately strict — a row without a Google media id (an index migrated
+        from the download-era relay, for instance) is never confirmed.
+        """
+        length = self._header_int("Content-Length", 0)
+        if length is None or length < 0:
+            self._send_error(400, "Content-Length must be an integer")
+            return
+        if length > MAX_CONFIRM_BODY_BYTES:
+            self._send_error(413, f"at most {MAX_CONFIRM_IDS} ids per request")
+            return
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw or b"{}")
+        except ValueError:
+            self._send_error(400, "body must be JSON", body_consumed=True)
+            return
+        ids = payload.get("ids") if isinstance(payload, dict) else None
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            self._send_error(400, "ids must be a list of strings", body_consumed=True)
+            return
+        if len(ids) > MAX_CONFIRM_IDS:
+            self._send_error(400, f"at most {MAX_CONFIRM_IDS} ids per request", body_consumed=True)
+            return
+        unique = list(dict.fromkeys(ids))
+        confirmed: list[str] = []
+        with self.srv.db() as db:
+            for start in range(0, len(unique), _SQL_IN_CHUNK):
+                chunk = unique[start:start + _SQL_IN_CHUNK]
+                marks = ", ".join("?" * len(chunk))
+                confirmed += [
+                    row["id"]
+                    for row in db.execute(
+                        "SELECT id FROM files WHERE state = 'uploaded'"
+                        " AND google_media_id IS NOT NULL"
+                        f" AND id IN ({marks})",
+                        chunk,
+                    )
+                ]
+        self._send_json(
+            200, {"confirmed": confirmed, "count": len(confirmed)}, body_consumed=True
+        )
 
     def _list_files(self) -> None:
         state = (self._query.get("state", ["pending"])[0] or "pending").lower()

@@ -24,6 +24,19 @@ class FakeMediaSource(
     }
 }
 
+/** In-memory [MediaDeleter]: remembers what it was asked to delete. */
+class FakeMediaDeleter(
+    private val results: Map<String, DeleteResult> = emptyMap(),
+) : MediaDeleter {
+
+    val attempted = mutableListOf<String>()
+
+    override fun delete(item: MediaItem): DeleteResult {
+        attempted += item.key
+        return results[item.key] ?: DeleteResult.DELETED
+    }
+}
+
 /** Remote store that keeps everything in memory and dedupes by checksum. */
 class FakeRemoteStore : RemoteStore {
 
@@ -35,6 +48,11 @@ class FakeRemoteStore : RemoteStore {
     var uploadErrors = mutableMapOf<String, () -> Nothing>()
     var statusError: (() -> Nothing)? = null
     var status = ServerStatus(pending = 0, pendingBytes = 0, uploaded = 0, failed = 0, googlePhotos = "configured")
+
+    /** Ids the relay reports as confirmed in Google Photos. */
+    val confirmedIds = mutableSetOf<String>()
+    val confirmedRequests = mutableListOf<List<String>>()
+    var confirmedError: (() -> Nothing)? = null
 
     private var nextId = 1
 
@@ -54,16 +72,29 @@ class FakeRemoteStore : RemoteStore {
         statusError?.invoke()
         return status
     }
+
+    override fun confirmed(ids: List<String>): Set<String> {
+        confirmedRequests += ids
+        confirmedError?.invoke()
+        return ids.filter { it in confirmedIds }.toSet()
+    }
 }
 
 /** In-memory [SyncState]. */
-class FakeState(uploaded: Set<String> = emptySet()) : SyncState {
+class FakeState(
+    uploaded: Set<String> = emptySet(),
+    remoteIds: Map<String, String> = emptyMap(),
+) : SyncState {
 
-    val uploadedKeys = LinkedHashSet(uploaded)
+    val uploadedKeys = LinkedHashSet(uploaded + remoteIds.keys)
+    private val remoteIds = LinkedHashMap(remoteIds)
 
     override fun isUploaded(key: String): Boolean = key in uploadedKeys
 
     override fun markUploaded(key: String, remoteId: String) {
         uploadedKeys += key
+        remoteIds[key] = remoteId
     }
+
+    override fun remoteId(key: String): String? = remoteIds[key]
 }

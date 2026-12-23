@@ -38,11 +38,40 @@ interface MediaSource {
 interface RemoteStore {
     fun upload(item: MediaItem, input: InputStream): UploadResult
     fun status(): ServerStatus
+
+    /**
+     * Of the relay's file ids, those Google Photos has confirmed. Anything else
+     * (still queued, refused by Google, unknown to the relay) is left out.
+     */
+    fun confirmed(ids: List<String>): Set<String>
 }
 
 interface SyncState {
     fun isUploaded(key: String): Boolean
     fun markUploaded(key: String, remoteId: String)
+
+    /** The relay's id for an uploaded item, or null when it was never sent. */
+    fun remoteId(key: String): String?
+}
+
+/** Removes media from the device. */
+interface MediaDeleter {
+    fun delete(item: MediaItem): DeleteResult
+}
+
+/** What happened to one delete attempt. */
+enum class DeleteResult {
+    /** The file is gone from the device. */
+    DELETED,
+
+    /** Nothing was there to delete any more. */
+    ALREADY_GONE,
+
+    /** Android wants the user to confirm before this one goes. */
+    NEEDS_CONSENT,
+
+    /** The file could not be deleted. */
+    FAILED,
 }
 
 sealed class SyncException(message: String, cause: Throwable? = null) : Exception(message, cause) {

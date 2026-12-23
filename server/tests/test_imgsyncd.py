@@ -562,6 +562,86 @@ class TestApi(ServerTestCase):
         self.assertEqual(status, 404)
 
 
+class TestConfirmed(ServerTestCase):
+    """POST /api/confirmed: which relay ids Google Photos has confirmed.
+
+    The app asks before it deletes anything from the phone, so the answer has to
+    be exactly the files with a media item in Google Photos: nothing pending,
+    nothing failed, nothing the relay never saw.
+    """
+
+    def confirm(self, ids, token=_UNSET):
+        return self.json_request(
+            "POST", "/api/confirmed", body=json.dumps({"ids": ids}).encode(), token=token
+        )
+
+    def test_only_files_google_photos_confirmed_are_reported(self):
+        _, done = self.upload("done.jpg", b"done")
+        _, rejected = self.upload("rejected.jpg", b"rejected")
+        _, waiting = self.upload("waiting.jpg", b"waiting")
+        self.assertTrue(self.worker.run_once())  # done.jpg
+        self.google.queue_error(UPLOAD_PATH, 400, "Failed to upload: unsupported file type")
+        self.assertTrue(self.worker.run_once())  # rejected.jpg
+
+        status, payload = self.confirm([done["id"], rejected["id"], waiting["id"], "unknown-id"])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["confirmed"], [done["id"]])
+        self.assertEqual(payload["count"], 1)
+
+    def test_a_file_is_confirmed_only_once_google_has_it(self):
+        _, up = self.upload("p.jpg", b"photo-bytes")
+
+        _, before = self.confirm([up["id"]])
+        self.assertEqual(before["confirmed"], [])
+
+        self.assertTrue(self.worker.run_once())
+
+        _, after = self.confirm([up["id"]])
+        self.assertEqual(after["confirmed"], [up["id"]])
+
+    def test_duplicate_ids_are_answered_once(self):
+        _, up = self.upload("a.jpg", b"a")
+        self.assertTrue(self.worker.run_once())
+
+        _, payload = self.confirm([up["id"], up["id"]])
+
+        self.assertEqual(payload["confirmed"], [up["id"]])
+
+    def test_an_empty_list_is_answered(self):
+        status, payload = self.confirm([])
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"confirmed": [], "count": 0})
+
+    def test_unknown_ids_are_not_confirmed(self):
+        status, payload = self.confirm(["nope", "still-nope"])
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["confirmed"], [])
+
+    def test_a_token_is_required(self):
+        status, _ = self.confirm([], token=None)
+        self.assertEqual(status, 401)
+
+    def test_a_body_that_is_not_a_list_of_ids_is_rejected(self):
+        for body in (b"not json", b"[]", b'{"ids": "abc"}', b'{"ids": [1, 2]}', b'{"ids": null}'):
+            with self.subTest(body=body):
+                status, _ = self.json_request("POST", "/api/confirmed", body=body)
+                self.assertEqual(status, 400)
+
+    def test_too_many_ids_are_rejected(self):
+        ids = [f"id-{n}" for n in range(imgsyncd.MAX_CONFIRM_IDS + 1)]
+        status, _ = self.confirm(ids)
+        self.assertEqual(status, 400)
+
+    def test_a_full_list_is_answered_in_one_request(self):
+        # The lookup is chunked, so a list at the limit does not trip SQLite's
+        # bound-parameter limit on older libraries.
+        ids = [f"id-{n}" for n in range(imgsyncd.MAX_CONFIRM_IDS)]
+        status, payload = self.confirm(ids)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["confirmed"], [])
+
+
 class TestValidation(ServerTestCase):
     def test_upload_without_filename_is_rejected(self):
         status, _ = self.json_request(
@@ -690,6 +770,16 @@ class TestMigration(ServerTestCase):
             out.write(b"queued")
         self.google = FakeGoogle()
         self._start_server()
+
+    def test_files_from_the_download_era_are_never_reported_as_confirmed(self):
+        # "Delivered" then meant the phone had fetched the file, not that Google
+        # Photos has it. Without a media id the relay cannot confirm a file, so
+        # the app must not delete the phone's copy.
+        status, payload = self.json_request(
+            "POST", "/api/confirmed", body=json.dumps({"ids": ["old1", "old2"]}).encode()
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["confirmed"], [])
 
     def test_delivered_files_count_as_uploaded_and_queued_files_are_pushed(self):
         _, listing = self.json_request("GET", "/api/files?state=uploaded")

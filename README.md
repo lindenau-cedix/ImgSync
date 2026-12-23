@@ -147,6 +147,7 @@ that reaches it, which is the setup behind Cloudflare Access.
 | --- | --- | --- |
 | `POST` | `/api/files` | Upload. Body is the raw file; metadata in headers: `X-Filename` (percent-encoded), `X-Mime-Type`, `X-Mtime-Sec`, `X-Date-Taken-Ms` (optional), `X-Device`. Requires `Content-Length`. → `201 {"id","duplicate":false}`, or `200 {"id","duplicate":true}` when the same checksum is already waiting or already in Google Photos |
 | `GET` | `/api/files?state=pending\|uploaded\|failed\|all&limit=N` | Listing, oldest first; entries carry `attempts`, `error` and `google_media_id` |
+| `POST` | `/api/confirmed` | Body `{"ids": [...]}` with at most 1000 relay ids → `{"confirmed": [...], "count": N}`: the subset Google Photos has confirmed (`uploaded` with a `google_media_id`). Pending, failed and unknown ids are left out. The app asks before it deletes anything from the phone, so nothing else counts. |
 | `GET` | `/api/stats` | `{"pending", "pending_bytes", "uploaded", "failed", "google_photos"}`; `google_photos` is `configured`, `missing` or `auth_failed` |
 | `GET` | `/api/health` | `{"ok": true}` |
 
@@ -213,6 +214,17 @@ is refreshed after every sync pass and at least every six hours, cannot be
 swiped away, and needs the notification permission. Like syncing it only runs
 while the profile is active.
 
+**Delete uploaded media** frees the phone: it removes the files Google Photos
+has confirmed, and only those. The app asks the server which of its uploads
+Google Photos has (`POST /api/confirmed`), shows how many files and how much
+space that is, and deletes them after you say so. Nothing is ever deleted in
+the background, and nothing else goes: files not sent yet, files the relay is
+still waiting to push, files Google refused, and files whose upload the server
+cannot confirm all stay. Android shows its own confirmation before media that
+other apps created is deleted; without that confirmation those files stay too.
+Deleting is permanent on the phone — the copy in Google Photos is the one that
+remains.
+
 ## Google Photos
 
 - Uploads are stored in **original quality** and count toward your Google
@@ -238,7 +250,8 @@ while the profile is active.
   Switch in and let the pass finish (or tap Sync now).
 - **The relay is not a backup.** With the default settings it deletes each
   file as soon as Google Photos confirms it. The originals stay in the
-  googleless profile until you delete them there.
+  googleless profile until you delete them there, with *Delete uploaded media*
+  or by hand.
 - **The refresh token is the weak point.** It lives in the relay's
   environment, and whoever can read it can add photos to your library (and
   nothing else). Revoke it in your

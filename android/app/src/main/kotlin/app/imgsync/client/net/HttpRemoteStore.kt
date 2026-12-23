@@ -5,6 +5,7 @@ import app.imgsync.client.core.RemoteStore
 import app.imgsync.client.core.ServerStatus
 import app.imgsync.client.core.SyncException
 import app.imgsync.client.core.UploadResult
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -80,6 +81,46 @@ class HttpRemoteStore(
         }
     }
 
+    override fun confirmed(ids: List<String>): Set<String> {
+        if (ids.isEmpty()) return emptySet()
+        val confirmed = mutableSetOf<String>()
+        for (batch in ids.chunked(CONFIRM_BATCH)) {
+            val connection = open("POST", "/api/confirmed")
+            try {
+                val body = JSONObject().put("ids", JSONArray(batch)).toString().toByteArray(Charsets.UTF_8)
+                connection.doOutput = true
+                connection.setFixedLengthStreamingMode(body.size)
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.outputStream.use { it.write(body) }
+
+                val status = connection.responseCode
+                val response = readResponse(connection, status)
+                if (status == 404) {
+                    throw SyncException.Permanent(
+                        "the relay does not answer /api/confirmed: update imgsyncd on the server",
+                    )
+                }
+                checkStatus(status, response)
+                confirmed += parseConfirmed(response)
+            } catch (e: IOException) {
+                throw SyncException.Transient(
+                    "asking the server what Google Photos has failed: ${e.message}",
+                    e,
+                )
+            } finally {
+                connection.disconnect()
+            }
+        }
+        return confirmed
+    }
+
+    private fun parseConfirmed(body: String): List<String> = try {
+        val array = parseJson(body).getJSONArray("confirmed")
+        (0 until array.length()).map { array.getString(it) }
+    } catch (e: JSONException) {
+        throw SyncException.Permanent("malformed server response: ${e.message}", e)
+    }
+
     private fun open(method: String, path: String): HttpURLConnection {
         val connection = URL(base + path).openConnection() as HttpURLConnection
         connection.requestMethod = method
@@ -138,5 +179,8 @@ class HttpRemoteStore(
 
     private companion object {
         const val COPY_BUFFER = 64 * 1024
+
+        /** Ids per /api/confirmed request; the relay caps a request at 1000. */
+        const val CONFIRM_BATCH = 500
     }
 }

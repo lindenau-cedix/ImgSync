@@ -26,6 +26,19 @@ class SqliteStateStore(context: Context) : SyncState {
         )
     }
 
+    override fun remoteId(key: String): String? {
+        helper.readableDatabase.query(
+            "uploaded",
+            arrayOf("remote_id"),
+            "key = ?",
+            arrayOf(key),
+            null,
+            null,
+            null,
+            "1",
+        ).use { cursor -> return if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }
+
     private fun exists(table: String, column: String, value: String): Boolean {
         helper.readableDatabase.query(
             table,
