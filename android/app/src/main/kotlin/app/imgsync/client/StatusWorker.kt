@@ -11,21 +11,22 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.imgsync.client.android.MediaStoreSource
 import app.imgsync.client.android.SqliteStateStore
-import app.imgsync.client.core.DailySchedule
-import app.imgsync.client.core.formatDailyStatus
+import app.imgsync.client.core.formatStatusLine
 import app.imgsync.client.net.HttpRemoteStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
-/** Once a day: how much has reached Google Photos and how much is still waiting. */
-class DailyStatusWorker(
+/** Keeps the status notification current: what Google Photos has, what is still waiting. */
+class StatusWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
@@ -48,7 +49,7 @@ class DailyStatusWorker(
             return@withContext Result.retry()
         }
 
-        StatusNotifier.notify(applicationContext, formatDailyStatus(server, notSentFromDevice()))
+        StatusNotifier.notify(applicationContext, formatStatusLine(server, notSentFromDevice()))
         Result.success()
     }
 
@@ -70,16 +71,24 @@ class DailyStatusWorker(
     }
 }
 
-/** Posts the daily status notification. */
+/**
+ * The permanent status notification: it stays in the shade, is refreshed in place
+ * and cannot be swiped away. Low importance, so the refreshes never make a sound.
+ */
 object StatusNotifier {
 
-    private const val CHANNEL_ID = "imgsync-daily"
+    private const val CHANNEL_ID = "imgsync-status"
+    private const val LEGACY_CHANNEL_ID = "imgsync-daily"
     private const val NOTIFICATION_ID = 4712
 
     fun notify(context: Context, text: String) {
-        context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Daily status", NotificationManager.IMPORTANCE_DEFAULT),
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Sync status", NotificationManager.IMPORTANCE_LOW),
         )
+        // Earlier builds posted a once-a-day notification on this channel.
+        manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+
         val open = PendingIntent.getActivity(
             context,
             0,
@@ -88,11 +97,12 @@ object StatusNotifier {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("ImgSync daily status")
+            .setContentTitle("ImgSync status")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setAutoCancel(true)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .build()
         try {
@@ -104,24 +114,38 @@ object StatusNotifier {
     }
 }
 
-/** Schedules the daily status notification for the next [DailySchedule.HOUR]:00 local time. */
-object DailyStatusScheduler {
+/**
+ * Keeps the status notification fresh: right after every sync pass, and at least
+ * every few hours when no pass ran.
+ */
+object StatusScheduler {
 
-    private const val WORK = "imgsync-daily-status"
+    private const val PERIODIC = "imgsync-status-periodic"
+    private const val REFRESH = "imgsync-status-refresh"
+
+    private fun constraints(): Constraints = Constraints.Builder()
+        .setRequiredNetworkType(NetworkType.CONNECTED)
+        .build()
 
     fun schedule(context: Context) {
-        val request = PeriodicWorkRequestBuilder<DailyStatusWorker>(24, TimeUnit.HOURS)
-            .setInitialDelay(
-                DailySchedule.millisUntilNext(System.currentTimeMillis()),
-                TimeUnit.MILLISECONDS,
-            )
-            .setConstraints(
-                Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
-            )
+        val request = PeriodicWorkRequestBuilder<StatusWorker>(6, TimeUnit.HOURS)
+            .setConstraints(constraints())
             .build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            WORK,
+            PERIODIC,
             ExistingPeriodicWorkPolicy.KEEP,
+            request,
+        )
+    }
+
+    /** Recomputes the status now; replaces a refresh that has not run yet. */
+    fun refreshNow(context: Context) {
+        val request = OneTimeWorkRequestBuilder<StatusWorker>()
+            .setConstraints(constraints())
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            REFRESH,
+            ExistingWorkPolicy.REPLACE,
             request,
         )
     }

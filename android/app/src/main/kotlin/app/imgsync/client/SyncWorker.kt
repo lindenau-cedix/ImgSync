@@ -82,6 +82,8 @@ class SyncWorker(
         }
 
         prefs.lastStatus = timestamp() + " " + outcome.message
+        // The permanent status notification follows every pass, successful or not.
+        StatusScheduler.refreshNow(applicationContext)
         when {
             outcome.fatal -> Result.failure()
             outcome.retry -> Result.retry()
