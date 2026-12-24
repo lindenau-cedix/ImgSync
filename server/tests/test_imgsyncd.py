@@ -642,6 +642,292 @@ class TestConfirmed(ServerTestCase):
         self.assertEqual(payload["confirmed"], [])
 
 
+class TestChunkedUpload(ServerTestCase):
+    """POST /api/uploads, PUT /api/uploads/<id>, GET /api/uploads/<id> and
+    POST /api/uploads/<id>/complete: files too large for a single request body.
+
+    Every request stays under the body limit a proxy in front of the relay
+    enforces (Cloudflare: 100 MB on Free and Pro), so a 2 GB video reaches the
+    relay as a sequence of small ones and resumes where it stopped.
+    """
+
+    def start(self, filename="clip.mp4", size=10240, mime="video/mp4",
+              mtime=1700000000, date_taken=None, device="phone-nosync", token=_UNSET):
+        payload = {
+            "filename": filename, "mime_type": mime, "size": size,
+            "mtime_sec": mtime, "device": device,
+        }
+        if date_taken is not None:
+            payload["date_taken_ms"] = date_taken
+        return self.json_request("POST", "/api/uploads", body=json.dumps(payload).encode(), token=token)
+
+    def chunk(self, upload_id, offset, data):
+        return self.json_request(
+            "PUT", f"/api/uploads/{upload_id}", body=data,
+            headers={"X-Chunk-Offset": str(offset), "Content-Type": "application/octet-stream"},
+        )
+
+    def complete(self, upload_id):
+        return self.json_request("POST", f"/api/uploads/{upload_id}/complete", body=b"")
+
+    def progress(self, upload_id):
+        return self.json_request("GET", f"/api/uploads/{upload_id}")
+
+    def send_all(self, upload_id, data, step):
+        offset = 0
+        while offset < len(data):
+            piece = data[offset:offset + step]
+            status, payload = self.chunk(upload_id, offset, piece)
+            self.assertEqual(status, 200)
+            offset += len(piece)
+            self.assertEqual(payload["received"], offset)
+        return offset
+
+    def part_path(self, upload_id):
+        return os.path.join(self.data_dir, "tmp", f"upload-{upload_id}.part")
+
+    def test_a_file_sent_in_chunks_reaches_google_photos(self):
+        data = bytes(range(256)) * 40  # 10240 bytes
+        status, started = self.start(date_taken=1699999999000)
+        self.assertEqual(status, 201)
+        upload_id = started["upload_id"]
+        self.assertEqual(started["received"], 0)
+        self.assertEqual(os.path.getsize(self.part_path(upload_id)), 0)
+
+        self.send_all(upload_id, data, 3000)
+
+        status, done = self.complete(upload_id)
+        self.assertEqual(status, 201)
+        self.assertEqual(done["duplicate"], False)
+        row = self.row(done["id"])
+        self.assertEqual(row["filename"], "clip.mp4")
+        self.assertEqual(row["mime_type"], "video/mp4")
+        self.assertEqual(row["size"], len(data))
+        self.assertEqual(row["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(row["mtime_sec"], 1700000000)
+        self.assertEqual(row["date_taken_ms"], 1699999999000)
+        self.assertEqual(row["device"], "phone-nosync")
+        self.assertEqual(row["state"], "pending")
+        self.assertFalse(os.path.exists(self.part_path(upload_id)))
+        self.assertEqual(self.progress(upload_id)[0], 404)
+
+        self.assertTrue(self.worker.run_once())
+
+        self.assertEqual(self.row(done["id"])["state"], "uploaded")
+        self.assertEqual(self.google.upload_requests[0]["body"], data)
+
+    def test_the_relay_reports_how_much_it_already_has(self):
+        _, started = self.start(size=10)
+        upload_id = started["upload_id"]
+
+        self.assertEqual(self.chunk(upload_id, 0, b"12345")[1], {"received": 5})
+        status, payload = self.progress(upload_id)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["received"], 5)
+        self.assertEqual(payload["size"], 10)
+
+    def test_a_chunk_at_the_wrong_offset_is_refused_with_the_real_offset(self):
+        _, started = self.start(size=10)
+        upload_id = started["upload_id"]
+        self.chunk(upload_id, 0, b"12345")
+
+        status, payload = self.chunk(upload_id, 0, b"abcde")
+
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["received"], 5)
+        self.assertEqual(os.path.getsize(self.part_path(upload_id)), 5)
+
+    def test_a_chunk_beyond_the_announced_size_is_refused(self):
+        _, started = self.start(size=10)
+        upload_id = started["upload_id"]
+
+        status, _ = self.chunk(upload_id, 0, b"12345678901")
+
+        self.assertEqual(status, 400)
+        self.assertEqual(self.progress(upload_id)[1]["received"], 0)
+
+    def test_a_chunk_over_the_chunk_limit_is_refused(self):
+        _, started = self.start(size=imgsyncd.MAX_CHUNK_BYTES + 1)
+        upload_id = started["upload_id"]
+
+        status, _ = self.json_request(
+            "PUT", f"/api/uploads/{upload_id}", body=b"x",
+            headers={
+                "X-Chunk-Offset": "0",
+                "Content-Length": str(imgsyncd.MAX_CHUNK_BYTES + 1),
+            },
+        )
+
+        self.assertEqual(status, 413)
+        self.assertEqual(self.progress(upload_id)[1]["received"], 0)
+
+    def test_a_chunk_without_content_length_or_offset_is_refused(self):
+        _, started = self.start(size=10)
+        upload_id = started["upload_id"]
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.putrequest("PUT", f"/api/uploads/{upload_id}")
+            conn.putheader("Authorization", f"Bearer {TOKEN}")
+            conn.putheader("X-Chunk-Offset", "0")
+            conn.endheaders()
+            conn.send(b"no-length")
+            status = conn.getresponse().status
+        finally:
+            conn.close()
+        self.assertEqual(status, 411)
+
+        status, _ = self.json_request("PUT", f"/api/uploads/{upload_id}", body=b"12345", headers={})
+        self.assertEqual(status, 400)  # no X-Chunk-Offset
+
+        status, _ = self.chunk(upload_id, 0, b"")
+        self.assertEqual(status, 400)  # nothing in the chunk
+
+    def test_an_incomplete_upload_cannot_be_completed(self):
+        _, started = self.start(size=10)
+        upload_id = started["upload_id"]
+        self.chunk(upload_id, 0, b"12345")
+
+        status, payload = self.complete(upload_id)
+
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["received"], 5)
+        self.assertEqual(payload["size"], 10)
+        self.assertTrue(os.path.exists(self.part_path(upload_id)))
+        _, listing = self.json_request("GET", "/api/files?state=pending")
+        self.assertEqual(listing["count"], 0)
+
+    def test_a_chunk_body_that_stops_early_leaves_the_offset_unchanged(self):
+        _, started = self.start(size=10)
+        upload_id = started["upload_id"]
+        self.chunk(upload_id, 0, b"12345")
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.putrequest("PUT", f"/api/uploads/{upload_id}")
+            conn.putheader("Authorization", f"Bearer {TOKEN}")
+            conn.putheader("X-Chunk-Offset", "5")
+            conn.putheader("Content-Length", "5")
+            conn.endheaders()
+            conn.send(b"ab")  # three bytes short
+        finally:
+            conn.close()
+        time.sleep(0.5)
+
+        # The half-written chunk is rolled back: the next chunk may start at 5.
+        self.assertEqual(self.progress(upload_id)[1]["received"], 5)
+        self.assertEqual(os.path.getsize(self.part_path(upload_id)), 5)
+        self.assertEqual(self.chunk(upload_id, 5, b"67890")[1], {"received": 10})
+        self.assertEqual(self.complete(upload_id)[0], 201)
+
+    def test_the_same_bytes_twice_are_reported_as_a_duplicate(self):
+        data = b"same bytes" * 100
+        _, first = self.start(size=len(data))
+        self.send_all(first["upload_id"], data, 300)
+        status, done = self.complete(first["upload_id"])
+        self.assertEqual(status, 201)
+
+        _, second = self.start(size=len(data))
+        self.send_all(second["upload_id"], data, 300)
+        status, again = self.complete(second["upload_id"])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(again, {"id": done["id"], "duplicate": True})
+        self.assertEqual(os.listdir(os.path.join(self.data_dir, "tmp")), [])
+        _, listing = self.json_request("GET", "/api/files?state=pending")
+        self.assertEqual(listing["count"], 1)
+
+    def test_bytes_already_in_google_photos_are_reported_as_a_duplicate(self):
+        data = b"photo bytes"
+        _, single = self.upload("p.jpg", data)
+        self.assertTrue(self.worker.run_once())
+
+        _, started = self.start(size=len(data))
+        self.send_all(started["upload_id"], data, 4)
+        status, done = self.complete(started["upload_id"])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(done, {"id": single["id"], "duplicate": True})
+
+    def test_an_unknown_upload_is_a_404(self):
+        unknown = "0" * 32
+        self.assertEqual(self.progress(unknown)[0], 404)
+        self.assertEqual(self.chunk(unknown, 0, b"x")[0], 404)
+        self.assertEqual(self.complete(unknown)[0], 404)
+        self.assertEqual(self.json_request("GET", "/api/uploads/not-hex")[0], 404)
+
+    def test_a_token_is_required(self):
+        status, _ = self.start(token=None)
+        self.assertEqual(status, 401)
+
+    def test_metadata_that_is_not_usable_is_rejected(self):
+        for payload in (
+            {"size": 10},
+            {"filename": "", "size": 10},
+            {"filename": "a.mp4", "size": 0},
+            {"filename": "a.mp4", "size": -1},
+            {"filename": "a.mp4", "size": "big"},
+            {"filename": "a.mp4", "size": 10, "mtime_sec": "soon"},
+            {"filename": "a.mp4", "size": 10, "date_taken_ms": "yesterday"},
+        ):
+            with self.subTest(payload=payload):
+                body = {"mime_type": "video/mp4", "device": "phone"}
+                body.update(payload)
+                status, _ = self.json_request(
+                    "POST", "/api/uploads", body=json.dumps(body).encode()
+                )
+                self.assertEqual(status, 400)
+        status, _ = self.json_request("POST", "/api/uploads", body=b"not json")
+        self.assertEqual(status, 400)
+        _, listing = self.json_request("GET", "/api/files?state=pending")
+        self.assertEqual(listing["count"], 0)
+        self.assertEqual(os.listdir(os.path.join(self.data_dir, "tmp")), [])
+
+    def test_the_filename_is_reduced_to_a_leaf_name(self):
+        _, started = self.start(filename="../../etc/passwd", size=1)
+        self.chunk(started["upload_id"], 0, b"x")
+        _, done = self.complete(started["upload_id"])
+        self.assertEqual(self.row(done["id"])["filename"], "passwd")
+
+    def test_sessions_that_went_idle_are_dropped_when_a_new_one_starts(self):
+        _, old = self.start(size=10)
+        self.chunk(old["upload_id"], 0, b"12345")
+        with self.server.db() as db:
+            db.execute(
+                "UPDATE uploads SET updated_at = ?",
+                (imgsyncd._now_ms() - imgsyncd.UPLOAD_SESSION_TTL_MS - 1000,),
+            )
+
+        status, _ = self.start(size=10)
+
+        self.assertEqual(status, 201)
+        self.assertEqual(self.progress(old["upload_id"])[0], 404)
+        self.assertFalse(os.path.exists(self.part_path(old["upload_id"])))
+
+    def test_too_many_sessions_at_once_are_refused(self):
+        for _ in range(imgsyncd.MAX_UPLOAD_SESSIONS):
+            self.assertEqual(self.start(size=10)[0], 201)
+
+        status, _ = self.start(size=10)
+
+        self.assertEqual(status, 429)
+        self.assertEqual(len(os.listdir(os.path.join(self.data_dir, "tmp"))),
+                         imgsyncd.MAX_UPLOAD_SESSIONS)
+
+
+class TestChunkedUploadSizeLimit(ServerTestCase):
+    max_upload_bytes = 1000
+
+    def test_a_file_over_the_size_limit_is_refused(self):
+        status, _ = self.json_request(
+            "POST", "/api/uploads",
+            body=json.dumps({"filename": "big.mp4", "size": 2000}).encode(),
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(os.listdir(os.path.join(self.data_dir, "tmp")), [])
+
+
 class TestValidation(ServerTestCase):
     def test_upload_without_filename_is_rejected(self):
         status, _ = self.json_request(

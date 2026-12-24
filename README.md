@@ -106,8 +106,9 @@ relay behind it needs no token of its own.
 
 Requests Access rejects never reach the relay; the app reports them as an
 authentication failure ("check the Client ID and Client Secret"). Cloudflare
-also caps the size of a single request body (the limit depends on the plan), so
-a file over it comes back as `413` and the uploader skips that file.
+also caps the size of a single request body (100 MB on Free and Pro, 200 MB on
+Business), so the app sends anything over 50 MiB in pieces and the relay puts
+it back together.
 
 ### Without Docker (systemd)
 
@@ -148,6 +149,10 @@ that reaches it, which is the setup behind Cloudflare Access.
 | `POST` | `/api/files` | Upload. Body is the raw file; metadata in headers: `X-Filename` (percent-encoded), `X-Mime-Type`, `X-Mtime-Sec`, `X-Date-Taken-Ms` (optional), `X-Device`. Requires `Content-Length`. → `201 {"id","duplicate":false}`, or `200 {"id","duplicate":true}` when the same checksum is already waiting or already in Google Photos |
 | `GET` | `/api/files?state=pending\|uploaded\|failed\|all&limit=N` | Listing, oldest first; entries carry `attempts`, `error` and `google_media_id` |
 | `POST` | `/api/confirmed` | Body `{"ids": [...]}` with at most 1000 relay ids → `{"confirmed": [...], "count": N}`: the subset Google Photos has confirmed (`uploaded` with a `google_media_id`). Pending, failed and unknown ids are left out. The app asks before it deletes anything from the phone, so nothing else counts. |
+| `POST` | `/api/uploads` | Start a chunked upload for a file too large for one request body. JSON body `{"filename","mime_type","size","mtime_sec","date_taken_ms"?,"device"}` → `201 {"upload_id","received":0}` |
+| `PUT` | `/api/uploads/<id>` | Send the next chunk. Body is the raw bytes (at most 64 MiB), `X-Chunk-Offset` says where they belong and must equal what the relay has → `200 {"received":N}`; a wrong offset is `409 {"received":N}` |
+| `GET` | `/api/uploads/<id>` | How much the relay holds: `{"upload_id","received","size"}`, for resuming |
+| `POST` | `/api/uploads/<id>/complete` | Once every byte is there: queues the file exactly like `POST /api/files` → `201 {"id","duplicate":false}` or `200 {"id","duplicate":true}`; `409` while bytes are missing |
 | `GET` | `/api/stats` | `{"pending", "pending_bytes", "uploaded", "failed", "google_photos"}`; `google_photos` is `configured`, `missing` or `auth_failed` |
 | `GET` | `/api/health` | `{"ok": true}` |
 
@@ -169,6 +174,10 @@ that reaches it, which is the setup behind Cloudflare Access.
 An index written by the older download-era relay is migrated on first start:
 files it had marked delivered count as uploaded, and files still pending are
 pushed to Google Photos.
+
+A chunked upload is assembled on disk before it is queued. One that stops
+halfway keeps its bytes for 24 hours, so the app can go on where it stopped;
+after that the relay drops it and the app starts over.
 
 ## Android app
 
@@ -207,6 +216,12 @@ profile is active and has network. Large backlogs chain extra passes. The
 status line shows what was sent and what the server reports about its queue
 (`waiting` = not in Google Photos yet).
 
+Files over 50 MiB are sent in 50 MiB pieces, because Cloudflare and most
+proxies refuse a bigger request body: a 2 GB video never reaches the server in
+one piece. The server keeps what it has, so a pass that is cut off — by a
+dropped connection or by Android stopping the job — goes on where it stopped
+on the next pass instead of starting over.
+
 A **permanent status notification** stays in the shade: how many files Google
 Photos has confirmed, how many are still waiting on the relay, and — when the
 photo/video permission is granted — how many this device has not sent yet. It
@@ -232,6 +247,9 @@ remains.
 - The API accepts photos up to 200 MB and videos up to 20 GB, in the formats
   listed in [Upload media](https://developers.google.com/photos/library/guides/upload-media#file-types-sizes).
   Anything else ends up `failed`.
+- The relay sends each file to Google in one request, which for a multi-GB
+  video takes minutes. If Google drops it, the file stays pending with a
+  backoff and is sent again; its blob is kept until Google confirms it.
 - Quota is 10,000 Library API requests per project per day (two per file:
   bytes, then media item). A big first sync can hit it; the relay backs off
   and the queue drains the next day.

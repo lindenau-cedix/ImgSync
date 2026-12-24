@@ -42,6 +42,12 @@ class FakeRemoteStore : RemoteStore {
 
     class Stored(val id: String, val bytes: ByteArray)
 
+    /** A chunked upload the relay is holding. */
+    class Session(val item: MediaItem) {
+        var received: Long = 0
+        val chunks = mutableListOf<Pair<Long, ByteArray>>()
+    }
+
     val stored = LinkedHashMap<String, Stored>()
     val uploads = mutableListOf<String>()
 
@@ -54,7 +60,21 @@ class FakeRemoteStore : RemoteStore {
     val confirmedRequests = mutableListOf<List<String>>()
     var confirmedError: (() -> Nothing)? = null
 
+    override var chunkBytes: Long = DEFAULT_CHUNK_BYTES
+    val sessions = LinkedHashMap<String, Session>()
+    val beginRequests = mutableListOf<MediaItem>()
+    val offsetQueries = mutableListOf<String>()
+    val chunkCalls = mutableListOf<Long>()
+    val completed = mutableListOf<String>()
+
+    /** Offset to fail on, like a connection that drops in the middle of a chunk. */
+    var chunkErrors = mutableMapOf<Long, () -> Nothing>()
+
+    /** Answers a chunk with another offset than the relay really has. */
+    var chunkReply: ((offset: Long, length: Long) -> Long)? = null
+
     private var nextId = 1
+    private var nextSession = 1
 
     override fun upload(item: MediaItem, input: InputStream): UploadResult {
         uploads += item.key
@@ -78,16 +98,55 @@ class FakeRemoteStore : RemoteStore {
         confirmedError?.invoke()
         return ids.filter { it in confirmedIds }.toSet()
     }
+
+    override fun beginUpload(item: MediaItem): String {
+        beginRequests += item
+        val id = "u${nextSession++}"
+        sessions[id] = Session(item)
+        return id
+    }
+
+    override fun uploadOffset(uploadId: String): Long? {
+        offsetQueries += uploadId
+        return sessions[uploadId]?.received
+    }
+
+    override fun uploadChunk(uploadId: String, offset: Long, input: InputStream, length: Long): Long {
+        chunkCalls += offset
+        chunkErrors[offset]?.invoke()
+        val session = sessions.getValue(uploadId)
+        check(offset == session.received) { "chunk at $offset, the relay has ${session.received}" }
+        val bytes = input.readNBytes(length.toInt())
+        if (bytes.size.toLong() != length) throw SyncException.Permanent("the file ended early")
+        session.chunks += offset to bytes
+        session.received += bytes.size
+        return chunkReply?.invoke(offset, length) ?: session.received
+    }
+
+    override fun completeUpload(uploadId: String): UploadResult {
+        val session = sessions.getValue(uploadId)
+        check(session.received == session.item.size) { "incomplete: ${session.received} of ${session.item.size}" }
+        val bytes = session.chunks.sortedBy { it.first }.flatMap { it.second.toList() }.toByteArray()
+        val sha = Hashing.sha256Hex(bytes)
+        val existing = stored.values.firstOrNull { Hashing.sha256Hex(it.bytes) == sha }
+        if (existing != null) return UploadResult(existing.id, true)
+        val id = "r${nextId++}"
+        stored[id] = Stored(id, bytes)
+        completed += uploadId
+        return UploadResult(id, false)
+    }
 }
 
 /** In-memory [SyncState]. */
 class FakeState(
     uploaded: Set<String> = emptySet(),
     remoteIds: Map<String, String> = emptyMap(),
+    uploadSessions: Map<String, String> = emptyMap(),
 ) : SyncState {
 
     val uploadedKeys = LinkedHashSet(uploaded + remoteIds.keys)
     private val remoteIds = LinkedHashMap(remoteIds)
+    private val uploadSessions = LinkedHashMap(uploadSessions)
 
     override fun isUploaded(key: String): Boolean = key in uploadedKeys
 
@@ -97,4 +156,14 @@ class FakeState(
     }
 
     override fun remoteId(key: String): String? = remoteIds[key]
+
+    override fun uploadSession(key: String): String? = uploadSessions[key]
+
+    override fun saveUploadSession(key: String, uploadId: String) {
+        uploadSessions[key] = uploadId
+    }
+
+    override fun clearUploadSession(key: String) {
+        uploadSessions.remove(key)
+    }
 }

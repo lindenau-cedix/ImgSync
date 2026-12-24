@@ -39,6 +39,35 @@ class SqliteStateStore(context: Context) : SyncState {
         ).use { cursor -> return if (cursor.moveToFirst()) cursor.getString(0) else null }
     }
 
+    override fun uploadSession(key: String): String? {
+        helper.readableDatabase.query(
+            "uploads",
+            arrayOf("upload_id"),
+            "key = ?",
+            arrayOf(key),
+            null,
+            null,
+            null,
+            "1",
+        ).use { cursor -> return if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }
+
+    override fun saveUploadSession(key: String, uploadId: String) {
+        helper.writableDatabase.insertWithOnConflict(
+            "uploads",
+            null,
+            ContentValues().apply {
+                put("key", key)
+                put("upload_id", uploadId)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    override fun clearUploadSession(key: String) {
+        helper.writableDatabase.delete("uploads", "key = ?", arrayOf(key))
+    }
+
     private fun exists(table: String, column: String, value: String): Boolean {
         helper.readableDatabase.query(
             table,
@@ -52,14 +81,22 @@ class SqliteStateStore(context: Context) : SyncState {
         ).use { cursor -> return cursor.moveToFirst() }
     }
 
-    private class Helper(context: Context) : SQLiteOpenHelper(context, "imgsync-state.db", null, 1) {
+    private class Helper(context: Context) : SQLiteOpenHelper(context, "imgsync-state.db", null, 2) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 "CREATE TABLE uploaded (" +
                     "key TEXT PRIMARY KEY, remote_id TEXT NOT NULL, uploaded_at INTEGER NOT NULL)",
             )
+            createUploads(db)
         }
 
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            // Version 2 added the chunked uploads that are still in progress.
+            createUploads(db)
+        }
+
+        private fun createUploads(db: SQLiteDatabase) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS uploads (key TEXT PRIMARY KEY, upload_id TEXT NOT NULL)")
+        }
     }
 }

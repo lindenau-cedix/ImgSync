@@ -2,6 +2,7 @@ package app.imgsync.client.net
 
 import app.imgsync.client.core.MediaItem
 import app.imgsync.client.core.RemoteStore
+import app.imgsync.client.core.DEFAULT_CHUNK_BYTES
 import app.imgsync.client.core.ServerStatus
 import app.imgsync.client.core.SyncException
 import app.imgsync.client.core.UploadResult
@@ -10,9 +11,22 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+
+/** Streams exactly [length] bytes; a stream that ends before that is a file that changed. */
+private fun InputStream.copyExactly(output: OutputStream, length: Long) {
+    val buffer = ByteArray(64 * 1024)
+    var left = length
+    while (left > 0) {
+        val read = read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+        if (read < 0) throw SyncException.Permanent("the file ended before all bytes were sent")
+        output.write(buffer, 0, read)
+        left -= read
+    }
+}
 
 /** Talks to imgsyncd over HTTP, authenticating with a Cloudflare Access service token. */
 class HttpRemoteStore(
@@ -119,6 +133,115 @@ class HttpRemoteStore(
         (0 until array.length()).map { array.getString(it) }
     } catch (e: JSONException) {
         throw SyncException.Permanent("malformed server response: ${e.message}", e)
+    }
+
+    // -- chunked uploads ---------------------------------------------------
+
+    override val chunkBytes: Long = DEFAULT_CHUNK_BYTES
+
+    override fun beginUpload(item: MediaItem): String {
+        val body = JSONObject().apply {
+            put("filename", item.displayName)
+            put("mime_type", item.mimeType)
+            put("size", item.size)
+            put("mtime_sec", item.mtimeSec)
+            put("device", deviceName)
+            item.dateTakenMs?.let { put("date_taken_ms", it) }
+        }.toString().toByteArray(Charsets.UTF_8)
+        return parseString(postJson("/api/uploads", body, routeMissing = true), "upload_id")
+    }
+
+    override fun uploadOffset(uploadId: String): Long? {
+        val connection = open("GET", "/api/uploads/$uploadId")
+        try {
+            val status = connection.responseCode
+            val body = readResponse(connection, status)
+            if (status == 404) return null
+            checkStatus(status, body)
+            return parseLong(body, "received")
+        } catch (e: IOException) {
+            throw SyncException.Transient("reading the upload progress failed: ${e.message}", e)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    override fun uploadChunk(uploadId: String, offset: Long, input: InputStream, length: Long): Long {
+        val connection = open("PUT", "/api/uploads/$uploadId")
+        try {
+            connection.doOutput = true
+            connection.setFixedLengthStreamingMode(length)
+            connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.setRequestProperty("X-Chunk-Offset", offset.toString())
+            connection.outputStream.use { output -> input.copyExactly(output, length) }
+
+            val status = connection.responseCode
+            val body = readResponse(connection, status)
+            if (status == 404) throw SyncException.Permanent("the relay no longer knows this upload")
+            if (status == 409) {
+                // The relay holds a different amount than the app thought; the
+                // next pass asks for its offset and goes on from there.
+                throw SyncException.Transient("the relay has other bytes for this upload: ${detailOf(body)}")
+            }
+            checkStatus(status, body)
+            return parseLong(body, "received")
+        } catch (e: IOException) {
+            throw SyncException.Transient("sending the chunk at $offset failed: ${e.message}", e)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    override fun completeUpload(uploadId: String): UploadResult {
+        val body = postJson("/api/uploads/$uploadId/complete", ByteArray(0), routeMissing = false)
+        return UploadResult(parseString(body, "id"), parseJson(body).optBoolean("duplicate", false))
+    }
+
+    /** POSTs a small JSON body; a 404 means the relay is too old or forgot the upload. */
+    private fun postJson(path: String, body: ByteArray, routeMissing: Boolean): String {
+        val connection = open("POST", path)
+        try {
+            connection.doOutput = true
+            connection.setFixedLengthStreamingMode(body.size)
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(body) }
+
+            val status = connection.responseCode
+            val response = readResponse(connection, status)
+            if (status == 404) {
+                throw SyncException.Permanent(
+                    if (routeMissing) {
+                        "the relay does not answer $path: update imgsyncd on the server"
+                    } else {
+                        "the relay no longer knows this upload"
+                    },
+                )
+            }
+            checkStatus(status, response)
+            return response
+        } catch (e: IOException) {
+            throw SyncException.Transient("request to $path failed: ${e.message}", e)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun parseString(body: String, field: String): String = try {
+        parseJson(body).getString(field)
+    } catch (e: JSONException) {
+        throw SyncException.Permanent("malformed server response: ${e.message}", e)
+    }
+
+    private fun parseLong(body: String, field: String): Long = try {
+        parseJson(body).getLong(field)
+    } catch (e: JSONException) {
+        throw SyncException.Permanent("malformed server response: ${e.message}", e)
+    }
+
+    private fun detailOf(body: String): String = try {
+        JSONObject(body).optString("error", "")
+    } catch (e: JSONException) {
+        ""
     }
 
     private fun open(method: String, path: String): HttpURLConnection {

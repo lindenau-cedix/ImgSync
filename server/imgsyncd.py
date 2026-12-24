@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -34,10 +35,22 @@ MAX_FILENAME_BYTES = 200
 
 # POST /api/confirmed: how many relay ids one request may ask about, and how
 # many of them go into a single SQL IN (...) — older SQLite builds cap the
-# number of bound parameters at 999.
+# number of bound parameters at 999. Also the cap for the small JSON bodies of
+# POST /api/confirmed and POST /api/uploads.
 MAX_CONFIRM_IDS = 1000
 MAX_CONFIRM_BODY_BYTES = 256 * 1024
 _SQL_IN_CHUNK = 500
+
+# Chunked uploads: a file too large for one request body is sent in pieces, so
+# every request stays under the body limit of a proxy in front of the relay
+# (Cloudflare caps a request body at 100 MB on Free and Pro). The relay keeps
+# what it has, so an interrupted upload resumes instead of starting over.
+MAX_CHUNK_BYTES = 64 * 1024 * 1024
+MAX_UPLOAD_SESSIONS = 32
+UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000
+
+_UPLOAD_ID = re.compile(r"/api/uploads/([0-9a-f]{32})")
+_UPLOAD_COMPLETE = re.compile(r"/api/uploads/([0-9a-f]{32})/complete")
 
 # How often the worker looks for files whose backoff has elapsed, and how it
 # spaces retries. Google asks for at least 30 s before retrying a 429.
@@ -74,6 +87,18 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS idx_files_state ON files(state, created_at);
 CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256, state);
+CREATE TABLE IF NOT EXISTS uploads (
+    id            TEXT PRIMARY KEY,
+    filename      TEXT NOT NULL,
+    mime_type     TEXT NOT NULL,
+    size          INTEGER NOT NULL,
+    mtime_sec     INTEGER NOT NULL,
+    date_taken_ms INTEGER,
+    device        TEXT NOT NULL,
+    received      INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
 """
 
 # Columns added after the first release, for indexes that already exist.
@@ -88,6 +113,35 @@ _ADDED_COLUMNS = (
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _drop_part(server: "_Server", upload_id: str) -> None:
+    try:
+        os.unlink(server.upload_part(upload_id))
+    except FileNotFoundError:
+        pass
+    server.forget_upload(upload_id)
+
+
+def _expire_uploads(server: "_Server") -> None:
+    """Drops chunked uploads that went idle, and part files nothing points to."""
+    cutoff = _now_ms() - UPLOAD_SESSION_TTL_MS
+    with server.db() as db:
+        for row in db.execute("SELECT id FROM uploads WHERE updated_at < ?", (cutoff,)).fetchall():
+            _drop_part(server, row["id"])
+        db.execute("DELETE FROM uploads WHERE updated_at < ?", (cutoff,))
+        known = {row["id"] for row in db.execute("SELECT id FROM uploads")}
+    for name in os.listdir(server.tmp_dir):
+        match = re.fullmatch(r"upload-([0-9a-f]{32})\.part", name)
+        if match and match.group(1) not in known:
+            try:
+                os.unlink(os.path.join(server.tmp_dir, name))
+            except FileNotFoundError:
+                pass
 
 
 def _migrate(db: sqlite3.Connection) -> None:
@@ -298,11 +352,14 @@ class _Server(ThreadingHTTPServer):
         self.blob_dir = os.path.join(data_dir, "blobs")
         self.tmp_dir = os.path.join(data_dir, "tmp")
         self.db_path = os.path.join(data_dir, "index.db")
+        self._upload_locks: dict[str, threading.Lock] = {}
+        self._upload_locks_guard = threading.Lock()
         os.makedirs(self.blob_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
         with self.db() as db:
             db.executescript(SCHEMA)
             _migrate(db)
+        _expire_uploads(self)
         self.google_worker: GooglePhotosWorker | None = None
         if google_client is not None:
             self.google_worker = GooglePhotosWorker(
@@ -318,6 +375,19 @@ class _Server(ThreadingHTTPServer):
     def wake_worker(self) -> None:
         if self.google_worker is not None:
             self.google_worker.wake()
+
+    # -- chunked uploads -------------------------------------------------
+    def upload_part(self, upload_id: str) -> str:
+        return os.path.join(self.tmp_dir, f"upload-{upload_id}.part")
+
+    def upload_lock(self, upload_id: str) -> threading.Lock:
+        """One lock per upload, so two chunks of it never interleave."""
+        with self._upload_locks_guard:
+            return self._upload_locks.setdefault(upload_id, threading.Lock())
+
+    def forget_upload(self, upload_id: str) -> None:
+        with self._upload_locks_guard:
+            self._upload_locks.pop(upload_id, None)
 
     def server_close(self) -> None:
         # A failed bind closes the half-built server before google_worker exists.
@@ -423,19 +493,41 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/files":
             self._list_files()
             return
+        match = _UPLOAD_ID.fullmatch(path)
+        if match:
+            self._upload_progress(match.group(1))
+            return
         self._send_error(404, "not found")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib signature
         if not self._authorized():
             self._unauthorized()
             return
-        if self._path() == "/api/files":
+        path = self._path()
+        if path == "/api/files":
             self._upload()
             return
-        if self._path() == "/api/confirmed":
+        if path == "/api/confirmed":
             self._confirmed()
             return
+        if path == "/api/uploads":
+            self._start_upload()
+            return
+        match = _UPLOAD_COMPLETE.fullmatch(path)
+        if match:
+            self._complete_upload(match.group(1))
+            return
         self._send_error(404, "not found")
+
+    def do_PUT(self) -> None:  # noqa: N802 - stdlib signature
+        if not self._authorized():
+            self._unauthorized()
+            return
+        match = _UPLOAD_ID.fullmatch(self._path())
+        if match is None:
+            self._send_error(404, "not found")
+            return
+        self._upload_chunk(match.group(1))
 
     # -- handlers --------------------------------------------------------
     def _upload(self) -> None:
@@ -557,6 +649,221 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(
             200, {"confirmed": confirmed, "count": len(confirmed)}, body_consumed=True
         )
+
+    # -- chunked uploads -------------------------------------------------
+    def _start_upload(self) -> None:
+        """Opens a session for a file that is sent in several requests."""
+        srv = self.srv
+        length = self._header_int("Content-Length", 0)
+        if length is None or length < 0:
+            self._send_error(400, "Content-Length must be an integer")
+            return
+        if length > MAX_CONFIRM_BODY_BYTES:
+            self._send_error(413, "metadata is too large")
+            return
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw or b"{}")
+        except ValueError:
+            self._send_error(400, "body must be JSON", body_consumed=True)
+            return
+        if not isinstance(payload, dict):
+            self._send_error(400, "body must be a JSON object", body_consumed=True)
+            return
+        filename_raw = payload.get("filename")
+        if not isinstance(filename_raw, str) or not filename_raw.strip():
+            self._send_error(400, "filename is required", body_consumed=True)
+            return
+        size = payload.get("size")
+        if not _is_int(size) or size <= 0:
+            self._send_error(400, "size must be a positive integer", body_consumed=True)
+            return
+        if size > srv.max_upload_bytes:
+            self._send_error(413, "file exceeds the configured size limit", body_consumed=True)
+            return
+        mtime = payload.get("mtime_sec", int(time.time()))
+        if not _is_int(mtime) or mtime < 0:
+            self._send_error(400, "mtime_sec must be an integer", body_consumed=True)
+            return
+        date_taken = payload.get("date_taken_ms")
+        if date_taken is not None and not _is_int(date_taken):
+            self._send_error(400, "date_taken_ms must be an integer", body_consumed=True)
+            return
+        filename = sanitize_filename(filename_raw)
+        mime = (str(payload.get("mime_type") or "").strip() or "application/octet-stream")[:100]
+        device = (str(payload.get("device") or "").strip() or "unknown")[:100]
+
+        upload_id = uuid.uuid4().hex
+        now = _now_ms()
+        _expire_uploads(srv)
+        with srv.db() as db:
+            count = db.execute("SELECT COUNT(*) AS n FROM uploads").fetchone()["n"]
+            if count >= MAX_UPLOAD_SESSIONS:
+                self._send_error(429, "too many uploads in progress", body_consumed=True)
+                return
+            db.execute(
+                "INSERT INTO uploads (id, filename, mime_type, size, mtime_sec,"
+                " date_taken_ms, device, received, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (upload_id, filename, mime, size, mtime, date_taken, device, now, now),
+            )
+        with open(srv.upload_part(upload_id), "wb"):
+            pass
+        self._send_json(201, {"upload_id": upload_id, "received": 0}, body_consumed=True)
+
+    def _upload_progress(self, upload_id: str) -> None:
+        """How many bytes the relay holds for an upload, for resuming it."""
+        with self.srv.db() as db:
+            row = db.execute(
+                "SELECT size, received FROM uploads WHERE id = ?", (upload_id,)
+            ).fetchone()
+        if row is None:
+            self._send_error(404, "unknown upload")
+            return
+        self._send_json(
+            200, {"upload_id": upload_id, "received": row["received"], "size": row["size"]}
+        )
+
+    def _upload_chunk(self, upload_id: str) -> None:
+        """Appends one chunk at the offset the client says it belongs at."""
+        srv = self.srv
+        length = self._header_int("Content-Length")
+        if length is None or length < 0:
+            self._send_error(411, "Content-Length header is required")
+            return
+        offset = self._header_int("X-Chunk-Offset")
+        if offset is None or offset < 0:
+            self._send_error(400, "X-Chunk-Offset must be an integer")
+            return
+        if length == 0:
+            self._send_error(400, "chunk is empty")
+            return
+        if length > MAX_CHUNK_BYTES:
+            self._send_error(413, "chunk exceeds the size limit")
+            return
+
+        with srv.upload_lock(upload_id):
+            with srv.db() as db:
+                row = db.execute(
+                    "SELECT size, received FROM uploads WHERE id = ?", (upload_id,)
+                ).fetchone()
+            if row is None:
+                self._send_error(404, "unknown upload")
+                return
+            received = row["received"]
+            if offset != received:
+                self._send_json(
+                    409,
+                    {"error": f"offset is {offset}, the relay has {received}",
+                     "received": received},
+                )
+                return
+            if offset + length > row["size"]:
+                self._send_error(400, "chunk goes beyond the announced size")
+                return
+
+            part = srv.upload_part(upload_id)
+            written = 0
+            try:
+                # A chunk that stopped halfway leaves bytes past `received`;
+                # they are not part of the file and must not be kept.
+                try:
+                    os.truncate(part, received)
+                except FileNotFoundError:
+                    with open(part, "wb"):
+                        pass
+                with open(part, "ab") as out:
+                    while written < length:
+                        chunk = self.rfile.read(min(CHUNK, length - written))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        written += len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                self._rollback(part, received)
+                raise
+            if written != length:
+                self._rollback(part, received)
+                self._send_error(400, "request body shorter than Content-Length")
+                return
+            with srv.db() as db:
+                db.execute(
+                    "UPDATE uploads SET received = ?, updated_at = ? WHERE id = ?",
+                    (offset + length, _now_ms(), upload_id),
+                )
+        self._send_json(200, {"received": offset + length}, body_consumed=True)
+
+    @staticmethod
+    def _rollback(part: str, received: int) -> None:
+        try:
+            os.truncate(part, received)
+        except FileNotFoundError:
+            pass
+
+    def _complete_upload(self, upload_id: str) -> None:
+        """Turns a fully sent upload into a queued file, like POST /api/files."""
+        srv = self.srv
+        length = self._header_int("Content-Length", 0)
+        if length is None or length < 0 or length > MAX_CONFIRM_BODY_BYTES:
+            self._send_error(400, "Content-Length must be an integer")
+            return
+        if length:
+            self.rfile.read(length)
+
+        with srv.upload_lock(upload_id):
+            with srv.db() as db:
+                row = db.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+            if row is None:
+                self._send_error(404, "unknown upload", body_consumed=True)
+                return
+            part = srv.upload_part(upload_id)
+            actual = os.path.getsize(part) if os.path.exists(part) else 0
+            if actual != row["size"]:
+                # The part file is the truth; tell the client where to go on.
+                with srv.db() as db:
+                    db.execute(
+                        "UPDATE uploads SET received = ?, updated_at = ? WHERE id = ?",
+                        (actual, _now_ms(), upload_id),
+                    )
+                self._send_json(
+                    409,
+                    {"error": "upload is incomplete", "received": actual, "size": row["size"]},
+                    body_consumed=True,
+                )
+                return
+
+            digest = hashlib.sha256()
+            with open(part, "rb") as src:
+                for chunk in iter(lambda: src.read(CHUNK), b""):
+                    digest.update(chunk)
+            sha = digest.hexdigest()
+            file_id = uuid.uuid4().hex
+            with srv.db() as db:
+                existing = db.execute(
+                    "SELECT id FROM files WHERE sha256 = ?"
+                    " AND state IN ('pending', 'uploaded')",
+                    (sha,),
+                ).fetchone()
+                if existing is not None:
+                    os.unlink(part)
+                    db.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
+                    srv.forget_upload(upload_id)
+                    self._send_json(
+                        200, {"id": existing["id"], "duplicate": True}, body_consumed=True
+                    )
+                    return
+                os.replace(part, os.path.join(srv.blob_dir, file_id))
+                db.execute(
+                    "INSERT INTO files (id, filename, mime_type, size, sha256, mtime_sec,"
+                    " date_taken_ms, device, state, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                    (file_id, row["filename"], row["mime_type"], row["size"], sha,
+                     row["mtime_sec"], row["date_taken_ms"], row["device"], _now_ms()),
+                )
+                db.execute("DELETE FROM uploads WHERE id = ?", (upload_id,))
+            srv.forget_upload(upload_id)
+        srv.wake_worker()
+        self._send_json(201, {"id": file_id, "duplicate": False}, body_consumed=True)
 
     def _list_files(self) -> None:
         state = (self._query.get("state", ["pending"])[0] or "pending").lower()

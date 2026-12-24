@@ -36,6 +36,12 @@ interface MediaSource {
 }
 
 interface RemoteStore {
+    /**
+     * Largest body one request may carry. A proxy in front of the relay caps it
+     * (Cloudflare: 100 MB on Free and Pro), so bigger files go in chunks.
+     */
+    val chunkBytes: Long
+
     fun upload(item: MediaItem, input: InputStream): UploadResult
     fun status(): ServerStatus
 
@@ -44,6 +50,18 @@ interface RemoteStore {
      * (still queued, refused by Google, unknown to the relay) is left out.
      */
     fun confirmed(ids: List<String>): Set<String>
+
+    /** Starts a chunked upload of a file too large for one request. */
+    fun beginUpload(item: MediaItem): String
+
+    /** Bytes the relay already holds for [uploadId], or null when it forgot it. */
+    fun uploadOffset(uploadId: String): Long?
+
+    /** Sends the next [length] bytes of [input] as the chunk at [offset]; returns the offset after it. */
+    fun uploadChunk(uploadId: String, offset: Long, input: InputStream, length: Long): Long
+
+    /** Finishes a chunked upload whose every byte the relay has. */
+    fun completeUpload(uploadId: String): UploadResult
 }
 
 interface SyncState {
@@ -52,6 +70,11 @@ interface SyncState {
 
     /** The relay's id for an uploaded item, or null when it was never sent. */
     fun remoteId(key: String): String?
+
+    /** The relay's chunked upload for a file that is still being sent, if any. */
+    fun uploadSession(key: String): String?
+    fun saveUploadSession(key: String, uploadId: String)
+    fun clearUploadSession(key: String)
 }
 
 /** Removes media from the device. */
@@ -99,3 +122,6 @@ data class UploadReport(
 }
 
 const val DEFAULT_BATCH_SIZE = 100
+
+/** Largest body one request to the relay may carry: half of Cloudflare's 100 MB cap. */
+const val DEFAULT_CHUNK_BYTES = 50L * 1024 * 1024

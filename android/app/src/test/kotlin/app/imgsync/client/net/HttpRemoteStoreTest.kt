@@ -297,6 +297,127 @@ class HttpRemoteStoreTest {
         assertThrows(SyncException.Permanent::class.java) { store().confirmed(listOf("a")) }
     }
 
+    // -- chunked uploads ---------------------------------------------------
+
+    private fun clip(size: Long = 9000) = MediaItem(
+        key = "video:1:$size:1700000123",
+        sourceId = "video:1",
+        displayName = "clip.mp4",
+        mimeType = "video/mp4",
+        size = size,
+        mtimeSec = 1_700_000_123L,
+        dateTakenMs = 1_699_999_999_000L,
+    )
+
+    @Test
+    fun beginUpload_posts_the_metadata_and_returns_the_upload_id() {
+        enqueue(201, """{"upload_id":"abc","received":0}""")
+
+        val uploadId = store().beginUpload(clip())
+
+        assertEquals("abc", uploadId)
+        val request = only()
+        assertEquals("POST", request.method)
+        assertEquals("/api/uploads", request.path)
+        assertEquals("application/json", request.getHeader("Content-Type"))
+        val json = JSONObject(request.body.readUtf8())
+        assertEquals("clip.mp4", json.getString("filename"))
+        assertEquals("video/mp4", json.getString("mime_type"))
+        assertEquals(9000L, json.getLong("size"))
+        assertEquals(1_700_000_123L, json.getLong("mtime_sec"))
+        assertEquals(1_699_999_999_000L, json.getLong("date_taken_ms"))
+        assertEquals("phone-a", json.getString("device"))
+    }
+
+    @Test
+    fun a_relay_without_chunked_uploads_is_reported_as_too_old() {
+        enqueue(404, """{"error":"not found"}""")
+
+        val error = assertThrows(SyncException.Permanent::class.java) { store().beginUpload(clip()) }
+
+        assertTrue(error.message, error.message!!.contains("imgsyncd"))
+    }
+
+    @Test
+    fun uploadOffset_reads_what_the_relay_already_holds() {
+        enqueue(200, """{"upload_id":"abc","received":1234,"size":9000}""")
+
+        assertEquals(1234L, store().uploadOffset("abc"))
+        val request = only()
+        assertEquals("GET", request.method)
+        assertEquals("/api/uploads/abc", request.path)
+    }
+
+    @Test
+    fun uploadOffset_of_an_upload_the_relay_forgot_is_null() {
+        enqueue(404, """{"error":"unknown upload"}""")
+
+        assertNull(store().uploadOffset("abc"))
+    }
+
+    @Test
+    fun uploadChunk_sends_exactly_the_next_bytes_of_the_stream() {
+        enqueue(200, """{"received":10}""")
+        val input = ByteArrayInputStream(ByteArray(20) { it.toByte() })
+
+        val received = store().uploadChunk("abc", 4, input, 6)
+
+        assertEquals(10L, received)
+        val request = only()
+        assertEquals("PUT", request.method)
+        assertEquals("/api/uploads/abc", request.path)
+        assertEquals("4", request.getHeader("X-Chunk-Offset"))
+        assertEquals("6", request.getHeader("Content-Length"))
+        assertArrayEquals(ByteArray(6) { it.toByte() }, request.body.readByteArray())
+        // The rest of the file is still to be read from the stream.
+        assertEquals(14, input.available())
+    }
+
+    @Test
+    fun uploadChunk_for_an_upload_the_relay_forgot_is_a_permanent_error() {
+        enqueue(404, """{"error":"unknown upload"}""")
+
+        assertThrows(SyncException.Permanent::class.java) {
+            store().uploadChunk("abc", 0, payload(5), 5)
+        }
+    }
+
+    @Test
+    fun uploadChunk_at_an_offset_the_relay_does_not_have_is_a_transient_error() {
+        enqueue(409, """{"error":"offset is 4, the relay has 0","received":0}""")
+
+        assertThrows(SyncException.Transient::class.java) {
+            store().uploadChunk("abc", 4, payload(5), 5)
+        }
+    }
+
+    @Test
+    fun a_file_that_ends_before_the_chunk_does_is_a_permanent_error() {
+        assertThrows(SyncException.Permanent::class.java) {
+            store().uploadChunk("abc", 0, payload(4), 10)
+        }
+    }
+
+    @Test
+    fun completeUpload_returns_the_file_the_relay_queued() {
+        enqueue(201, """{"id":"f1","duplicate":false}""")
+
+        val result = store().completeUpload("abc")
+
+        assertEquals("f1", result.id)
+        assertEquals(false, result.duplicate)
+        val request = only()
+        assertEquals("POST", request.method)
+        assertEquals("/api/uploads/abc/complete", request.path)
+    }
+
+    @Test
+    fun completeUpload_for_an_upload_the_relay_forgot_is_a_permanent_error() {
+        enqueue(404, """{"error":"unknown upload"}""")
+
+        assertThrows(SyncException.Permanent::class.java) { store().completeUpload("abc") }
+    }
+
     @Test
     fun trailing_slashes_in_the_base_url_are_ignored() {
         enqueue(201, """{"id":"abc","duplicate":false}""")
